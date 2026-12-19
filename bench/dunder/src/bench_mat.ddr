@@ -1,0 +1,488 @@
+// Matrix workloads (6..13, 20) — exact SPEC.md parity.
+capability unsafe
+
+import std.math
+import linalg.vec.{Vec3, Vec4}
+import linalg.mat.{
+    Mat4,
+    mat4_mul_chain_table,
+    mat4_mul_batch,
+    mat4_mul_vec4_batch,
+    mat4_transform_point3_batch,
+    mat4_inverse_general_batch,
+    mat4_inverse_affine_batch,
+    mat4_transpose_batch,
+    mat4_perspective_look_at_batch,
+    mat4_from_trs_batch,
+}
+import linalg.quat.Quat
+import .common.{Rng, WARMUP_SAMPLES, TIMED_SAMPLES, calibrate_reps, emit_entry, now_ns, sink_f32}
+
+fn sum_mat4s(arr: &[]Mat4) -> (f64, f64) {
+    mut cs := 0.0
+    mut ab := 0.0
+    mut i := usize(0)
+    while i < usize(arr.len) {
+        a := arr[i].to_cols_array()
+        mut k := usize(0)
+        while k < usize(16) {
+            d := f64(a[k])
+            cs = cs + d
+            ab = ab + d.abs()
+            k = k + usize(1)
+        }
+        i = i + usize(1)
+    }
+    (cs, ab)
+}
+
+pub fn bench_mat4_mul_chain() {
+    n := usize(1048576)
+    mut rng := Rng::new(u32(6))
+    mut table: []Mat4 = []
+    mut i := usize(0)
+    while i < usize(64) {
+        table.push(Mat4::from_cols_array(rng.mat4_rot()))
+        i = i + usize(1)
+    }
+    mut last := Mat4::identity()
+    last = unsafe { mat4_mul_chain_table(table.as_ptr(), usize(63), n) }
+    sink_f32(last.c0.get(usize(0)))
+    t0 := now_ns()
+    last = unsafe { mat4_mul_chain_table(table.as_ptr(), usize(63), n) }
+    sink_f32(last.c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            last = unsafe { mat4_mul_chain_table(table.as_ptr(), usize(63), n) }
+            sink_f32(last.c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            last = unsafe { mat4_mul_chain_table(table.as_ptr(), usize(63), n) }
+            sink_f32(last.c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    arr := last.to_cols_array()
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < usize(16) {
+        d := f64(arr[i])
+        cs = cs + d
+        ab = ab + d.abs()
+        i = i + usize(1)
+    }
+    emit_entry("mat4_mul_chain", n, reps, usize(4096), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_mul_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(7))
+    mut a: []Mat4 = []
+    mut b: []Mat4 = []
+    mut out: []Mat4 = []
+    mut i := usize(0)
+    while i < n { a.push(Mat4::from_cols_array(rng.mat4_affine())); i = i + usize(1) }
+    i = usize(0)
+    while i < n { b.push(Mat4::from_cols_array(rng.mat4_affine())); out.push(Mat4::identity()); i = i + usize(1) }
+    unsafe { mat4_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    t0 := now_ns()
+    unsafe { mat4_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_mat4s(&out)
+    emit_entry("mat4_mul_batch", n, reps, n * usize(192), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_mul_vec4_batch() {
+    n := usize(100000)
+    mut rng := Rng::new(u32(8))
+    mut mats: []Mat4 = []
+    mut v: []Vec4 = []
+    mut out: []Vec4 = []
+    mut i := usize(0)
+    while i < usize(64) { mats.push(Mat4::from_cols_array(rng.mat4_affine())); i = i + usize(1) }
+    i = usize(0)
+    while i < n {
+        vv := rng.vec4(f32(-100.0), f32(100.0))
+        v.push(Vec4::new(vv[0], vv[1], vv[2], vv[3]))
+        out.push(Vec4::zero())
+        i = i + usize(1)
+    }
+    unsafe { mat4_mul_vec4_batch(mats.as_ptr(), usize(63), v.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    t0 := now_ns()
+    unsafe { mat4_mul_vec4_batch(mats.as_ptr(), usize(63), v.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_mul_vec4_batch(mats.as_ptr(), usize(63), v.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_mul_vec4_batch(mats.as_ptr(), usize(63), v.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        x := f64(out[i].x()); y := f64(out[i].y()); z := f64(out[i].z()); ww := f64(out[i].w())
+        cs = cs + x + y + z + ww
+        ab = ab + x.abs() + y.abs() + z.abs() + ww.abs()
+        i = i + usize(1)
+    }
+    emit_entry("mat4_mul_vec4_batch", n, reps, usize(4096) + n * usize(32), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_transform_point3_batch() {
+    n := usize(100000)
+    mut rng := Rng::new(u32(9))
+    mut mats: []Mat4 = []
+    mut p: []Vec3 = []
+    mut out: []Vec3 = []
+    mut i := usize(0)
+    while i < usize(64) { mats.push(Mat4::from_cols_array(rng.mat4_affine())); i = i + usize(1) }
+    i = usize(0)
+    while i < n {
+        vv := rng.vec3(f32(-100.0), f32(100.0))
+        p.push(Vec3::new(vv[0], vv[1], vv[2]))
+        out.push(Vec3::zero())
+        i = i + usize(1)
+    }
+    unsafe { mat4_transform_point3_batch(mats.as_ptr(), usize(63), p.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x)
+    t0 := now_ns()
+    unsafe { mat4_transform_point3_batch(mats.as_ptr(), usize(63), p.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x)
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_transform_point3_batch(mats.as_ptr(), usize(63), p.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_transform_point3_batch(mats.as_ptr(), usize(63), p.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        x := f64(out[i].x); y := f64(out[i].y); z := f64(out[i].z)
+        cs = cs + x + y + z
+        ab = ab + x.abs() + y.abs() + z.abs()
+        i = i + usize(1)
+    }
+    emit_entry("mat4_transform_point3_batch", n, reps, usize(4096) + n * usize(24), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_inverse_general_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(10))
+    mut a: []Mat4 = []
+    mut out: []Mat4 = []
+    mut i := usize(0)
+    while i < n { a.push(Mat4::from_cols_array(rng.mat4_non_affine_inv())); out.push(Mat4::identity()); i = i + usize(1) }
+    unsafe { mat4_inverse_general_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    t0 := now_ns()
+    unsafe { mat4_inverse_general_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_inverse_general_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_inverse_general_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_mat4s(&out)
+    emit_entry("mat4_inverse_general_batch", n, reps, n * usize(128), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_inverse_affine_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(11))
+    mut a: []Mat4 = []
+    mut out: []Mat4 = []
+    mut i := usize(0)
+    while i < n { a.push(Mat4::from_cols_array(rng.mat4_affine())); out.push(Mat4::identity()); i = i + usize(1) }
+    unsafe { mat4_inverse_affine_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    t0 := now_ns()
+    unsafe { mat4_inverse_affine_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_inverse_affine_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_inverse_affine_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_mat4s(&out)
+    emit_entry("mat4_inverse_affine_batch", n, reps, n * usize(128), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_transpose_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(12))
+    mut a: []Mat4 = []
+    mut out: []Mat4 = []
+    mut i := usize(0)
+    while i < n { a.push(Mat4::from_cols_array(rng.mat4_non_affine_inv())); out.push(Mat4::identity()); i = i + usize(1) }
+    unsafe { mat4_transpose_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    t0 := now_ns()
+    unsafe { mat4_transpose_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_transpose_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_transpose_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_mat4s(&out)
+    emit_entry("mat4_transpose_batch", n, reps, n * usize(128), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_perspective_look_at_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(13))
+    mut eyes: []Vec3 = []
+    mut targets: []Vec3 = []
+    mut fovs: []f32 = []
+    mut aspects: []f32 = []
+    mut zns: []f32 = []
+    mut zfs: []f32 = []
+    mut out: []Mat4 = []
+    two_pi := f32(6.28318530717958647692)
+    mut i := usize(0)
+    while i < n {
+        ea := rng.vec3(f32(-50.0), f32(50.0))
+        yaw := rng.range(f32(0.0), two_pi)
+        pitch := rng.range(f32(-0.8), f32(0.8))
+        dist := rng.range(f32(5.0), f32(30.0))
+        fov := rng.range(f32(0.5), f32(1.8))
+        aspect := rng.range(f32(1.0), f32(2.5))
+        zn := rng.range(f32(0.05), f32(1.0))
+        zf := rng.range(f32(50.0), f32(1000.0))
+        cp := f32(math.cos(f64(pitch)))
+        cy := f32(math.cos(f64(yaw)))
+        sp := f32(math.sin(f64(pitch)))
+        sy := f32(math.sin(f64(yaw)))
+        eyes.push(Vec3::new(ea[0], ea[1], ea[2]))
+        targets.push(Vec3::new(ea[0] + dist * cp * cy, ea[1] + dist * sp, ea[2] + dist * cp * sy))
+        fovs.push(fov)
+        aspects.push(aspect)
+        zns.push(zn)
+        zfs.push(zf)
+        out.push(Mat4::identity())
+        i = i + usize(1)
+    }
+    up := Vec3::new(f32(0.0), f32(1.0), f32(0.0))
+    unsafe { mat4_perspective_look_at_batch(eyes.as_ptr(), targets.as_ptr(), up, fovs.as_ptr(), aspects.as_ptr(), zns.as_ptr(), zfs.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    t0 := now_ns()
+    unsafe { mat4_perspective_look_at_batch(eyes.as_ptr(), targets.as_ptr(), up, fovs.as_ptr(), aspects.as_ptr(), zns.as_ptr(), zfs.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_perspective_look_at_batch(eyes.as_ptr(), targets.as_ptr(), up, fovs.as_ptr(), aspects.as_ptr(), zns.as_ptr(), zfs.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_perspective_look_at_batch(eyes.as_ptr(), targets.as_ptr(), up, fovs.as_ptr(), aspects.as_ptr(), zns.as_ptr(), zfs.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_mat4s(&out)
+    emit_entry("mat4_perspective_look_at_batch", n, reps, n * usize(104), &samples, cs, ab, false)
+}
+
+pub fn bench_mat4_from_trs_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(20))
+    mut t: []Vec3 = []
+    mut q: []Quat = []
+    mut sc: []Vec3 = []
+    mut out: []Mat4 = []
+    mut i := usize(0)
+    while i < n { vv := rng.vec3(f32(-50.0), f32(50.0)); t.push(Vec3::new(vv[0], vv[1], vv[2])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { qv := rng.unit_quat(); q.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { sv := rng.vec3(f32(0.5), f32(2.5)); sc.push(Vec3::new(sv[0], sv[1], sv[2])); out.push(Mat4::identity()); i = i + usize(1) }
+    unsafe { mat4_from_trs_batch(t.as_ptr(), q.as_ptr(), sc.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    t0 := now_ns()
+    unsafe { mat4_from_trs_batch(t.as_ptr(), q.as_ptr(), sc.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_from_trs_batch(t.as_ptr(), q.as_ptr(), sc.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { mat4_from_trs_batch(t.as_ptr(), q.as_ptr(), sc.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_mat4s(&out)
+    emit_entry("mat4_from_trs_batch", n, reps, n * usize(104), &samples, cs, ab, false)
+}

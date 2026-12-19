@@ -1,0 +1,85 @@
+capability stdio, unsafe
+
+import std.sys
+import .bench_vec.{
+    bench_vec3_dot_aos,
+    bench_vec3_cross_aos,
+    bench_vec3_normalize_aos,
+    bench_vec4_dot_aos,
+    bench_vec4_fma_aos,
+    bench_vec3_dot_soa,
+    bench_vec3_cross_soa,
+    bench_vec3_normalize_soa,
+}
+import .bench_mat.{
+    bench_mat4_mul_chain,
+    bench_mat4_mul_batch,
+    bench_mat4_mul_vec4_batch,
+    bench_mat4_transform_point3_batch,
+    bench_mat4_inverse_general_batch,
+    bench_mat4_inverse_affine_batch,
+    bench_mat4_transpose_batch,
+    bench_mat4_perspective_look_at_batch,
+    bench_mat4_from_trs_batch,
+}
+import .bench_quat_geom.{
+    bench_quat_mul_chain,
+    bench_quat_mul_batch,
+    bench_quat_normalize_batch,
+    bench_quat_rotate_vec3_batch,
+    bench_quat_slerp_batch,
+    bench_quat_to_mat4_batch,
+    bench_skinning_pipeline,
+    bench_frustum_cull_spheres,
+    bench_aabb_transform_batch,
+    bench_quat_mul_soa,
+    bench_quat_slerp_soa,
+}
+
+pub fn main() -> i32 {
+    mode := if sys.arg_count() > 1 { sys.arg(1) } else { "aos" }
+    if mode.as_str() == "soa" {
+        print("{\n  \"libraries\": {\n    \"dunder_soa\": {\n")
+        print("      \"version\": \"0.1.0-dunder-2.8.0\",\n")
+        print("      \"notes\": \"Pure Dunder 2.8.0 SoA4/AoSoA4 kernels (separate from AoS table!)\",\n")
+        print("      \"workloads\": {\n")
+        bench_vec3_dot_soa()
+        bench_vec3_cross_soa()
+        bench_vec3_normalize_soa()
+        bench_quat_mul_soa()
+        bench_quat_slerp_soa()
+        bench_frustum_cull_spheres(true, true)
+        print("      }\n    }\n  }\n}\n")
+        return 0
+    }
+
+    print("{\n  \"libraries\": {\n    \"dunder_aos\": {\n")
+    print("      \"version\": \"0.1.0-dunder-2.8.0\",\n")
+    print("      \"notes\": \"Pure Dunder 2.8.0 AoS batch/chain kernels (same memory layout as rivals)\",\n")
+    print("      \"workloads\": {\n")
+    bench_vec3_dot_aos()
+    bench_vec3_cross_aos()
+    bench_vec3_normalize_aos()
+    bench_vec4_dot_aos()
+    bench_vec4_fma_aos()
+    bench_mat4_mul_chain()
+    bench_mat4_mul_batch()
+    bench_mat4_mul_vec4_batch()
+    bench_mat4_transform_point3_batch()
+    bench_mat4_inverse_general_batch()
+    bench_mat4_inverse_affine_batch()
+    bench_mat4_transpose_batch()
+    bench_mat4_perspective_look_at_batch()
+    bench_quat_mul_chain()
+    bench_quat_mul_batch()
+    bench_quat_normalize_batch()
+    bench_quat_rotate_vec3_batch()
+    bench_quat_slerp_batch()
+    bench_quat_to_mat4_batch()
+    bench_mat4_from_trs_batch()
+    bench_skinning_pipeline()
+    bench_frustum_cull_spheres(false, false)
+    bench_aabb_transform_batch()
+    print("      }\n    }\n  }\n}\n")
+    0
+}

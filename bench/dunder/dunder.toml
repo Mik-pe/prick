@@ -1,0 +1,7 @@
+name = "prick-bench"
+version = "0.1.0"
+dunder = "2.8"
+root = "src/main.ddr"
+
+[dependencies]
+linalg = { path = "../..", capabilities = ["unsafe"] }

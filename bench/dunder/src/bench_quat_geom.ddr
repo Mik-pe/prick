@@ -1,0 +1,668 @@
+// Quaternion (14..19) and Geometry/Pipeline (21..23) workloads + SoA4 quat/frustum workloads.
+capability unsafe
+
+import std.simd.F32x4
+import linalg.vec.Vec3
+import linalg.mat.Mat4
+import linalg.quat.{
+    Quat,
+    quat_mul_chain_table,
+    quat_mul_batch,
+    quat_normalize_batch,
+    quat_rotate_vec3_batch,
+    quat_slerp_batch,
+    quat_to_mat4_batch,
+}
+import linalg.geom.{
+    Plane,
+    Sphere,
+    Frustum,
+    frustum_cull_spheres,
+    frustum_cull_spheres_soa,
+    aabb_minmax_vec3_transform_batch,
+    skinning_pipeline,
+}
+import linalg.soa.{Quatx4, quatx4_mul_batch, quatx4_slerp_batch}
+import .common.{Rng, WARMUP_SAMPLES, TIMED_SAMPLES, calibrate_reps, emit_entry, gen_frustum_planes_ref, now_ns, sink_f32, sink_u64}
+
+fn sum_quats(arr: &[]Quat) -> (f64, f64) {
+    mut cs := 0.0
+    mut ab := 0.0
+    mut i := usize(0)
+    while i < usize(arr.len) {
+        x := f64(arr[i].x()); y := f64(arr[i].y()); z := f64(arr[i].z()); w := f64(arr[i].w())
+        cs = cs + x + y + z + w
+        ab = ab + x.abs() + y.abs() + z.abs() + w.abs()
+        i = i + usize(1)
+    }
+    (cs, ab)
+}
+
+fn sum_vec3s(arr: &[]Vec3) -> (f64, f64) {
+    mut cs := 0.0
+    mut ab := 0.0
+    mut i := usize(0)
+    while i < usize(arr.len) {
+        x := f64(arr[i].x); y := f64(arr[i].y); z := f64(arr[i].z)
+        cs = cs + x + y + z
+        ab = ab + x.abs() + y.abs() + z.abs()
+        i = i + usize(1)
+    }
+    (cs, ab)
+}
+
+pub fn bench_quat_mul_chain() {
+    n := usize(1048576)
+    mut rng := Rng::new(u32(14))
+    mut table: []Quat = []
+    mut i := usize(0)
+    while i < usize(64) {
+        qv := rng.unit_quat()
+        table.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3]))
+        i = i + usize(1)
+    }
+    mut last := unsafe { quat_mul_chain_table(table.as_ptr(), usize(63), n) }
+    sink_f32(last.x())
+    t0 := now_ns()
+    last = unsafe { quat_mul_chain_table(table.as_ptr(), usize(63), n) }
+    sink_f32(last.x())
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            last = unsafe { quat_mul_chain_table(table.as_ptr(), usize(63), n) }
+            sink_f32(last.x())
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            last = unsafe { quat_mul_chain_table(table.as_ptr(), usize(63), n) }
+            sink_f32(last.x())
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    x := f64(last.x()); y := f64(last.y()); z := f64(last.z()); ww := f64(last.w())
+    emit_entry("quat_mul_chain", n, reps, usize(1024), &samples, x + y + z + ww, x.abs() + y.abs() + z.abs() + ww.abs(), false)
+}
+
+pub fn bench_quat_mul_batch() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(15))
+    mut a: []Quat = []
+    mut b: []Quat = []
+    mut out: []Quat = []
+    mut i := usize(0)
+    while i < n { qv := rng.unit_quat(); a.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { qv := rng.unit_quat(); b.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); out.push(Quat::identity()); i = i + usize(1) }
+    unsafe { quat_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    t0 := now_ns()
+    unsafe { quat_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_mul_batch(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_quats(&out)
+    emit_entry("quat_mul_batch", n, reps, n * usize(48), &samples, cs, ab, false)
+}
+
+pub fn bench_quat_normalize_batch() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(16))
+    mut a: []Quat = []
+    mut out: []Quat = []
+    mut i := usize(0)
+    while i < n { qv := rng.quat_nonzero(); a.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); out.push(Quat::identity()); i = i + usize(1) }
+    unsafe { quat_normalize_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    t0 := now_ns()
+    unsafe { quat_normalize_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_normalize_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_normalize_batch(a.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_quats(&out)
+    emit_entry("quat_normalize_batch", n, reps, n * usize(32), &samples, cs, ab, false)
+}
+
+pub fn bench_quat_rotate_vec3_batch() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(17))
+    mut q: []Quat = []
+    mut v: []Vec3 = []
+    mut out: []Vec3 = []
+    mut i := usize(0)
+    while i < n { qv := rng.unit_quat(); q.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { vv := rng.vec3(f32(-10.0), f32(10.0)); v.push(Vec3::new(vv[0], vv[1], vv[2])); out.push(Vec3::zero()); i = i + usize(1) }
+    unsafe { quat_rotate_vec3_batch(q.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x)
+    t0 := now_ns()
+    unsafe { quat_rotate_vec3_batch(q.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x)
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_rotate_vec3_batch(q.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_rotate_vec3_batch(q.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_vec3s(&out)
+    emit_entry("quat_rotate_vec3_batch", n, reps, n * usize(40), &samples, cs, ab, false)
+}
+
+pub fn bench_quat_slerp_batch() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(18))
+    mut a: []Quat = []
+    mut b: []Quat = []
+    mut t: []f32 = []
+    mut out: []Quat = []
+    mut i := usize(0)
+    while i < n { qv := rng.unit_quat(); a.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { qv := rng.unit_quat(); b.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { t.push(rng.range(f32(0.0), f32(1.0))); out.push(Quat::identity()); i = i + usize(1) }
+    unsafe { quat_slerp_batch(a.as_ptr(), b.as_ptr(), t.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    t0 := now_ns()
+    unsafe { quat_slerp_batch(a.as_ptr(), b.as_ptr(), t.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x())
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_slerp_batch(a.as_ptr(), b.as_ptr(), t.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_slerp_batch(a.as_ptr(), b.as_ptr(), t.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_quats(&out)
+    emit_entry("quat_slerp_batch", n, reps, n * usize(52), &samples, cs, ab, false)
+}
+
+pub fn bench_quat_to_mat4_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(19))
+    mut q: []Quat = []
+    mut out: []Mat4 = []
+    mut i := usize(0)
+    while i < n { qv := rng.unit_quat(); q.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); out.push(Mat4::identity()); i = i + usize(1) }
+    unsafe { quat_to_mat4_batch(q.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    t0 := now_ns()
+    unsafe { quat_to_mat4_batch(q.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].c0.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_to_mat4_batch(q.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quat_to_mat4_batch(q.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].c0.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        arr := out[i].to_cols_array()
+        mut k := usize(0)
+        while k < usize(16) {
+            d := f64(arr[k]); cs = cs + d; ab = ab + d.abs()
+            k = k + usize(1)
+        }
+        i = i + usize(1)
+    }
+    emit_entry("quat_to_mat4_batch", n, reps, n * usize(80), &samples, cs, ab, false)
+}
+
+pub fn bench_skinning_pipeline() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(21))
+    mut parent: []Mat4 = []
+    mut t: []Vec3 = []
+    mut q: []Quat = []
+    mut sc: []Vec3 = []
+    mut v: []Vec3 = []
+    mut out: []Vec3 = []
+    mut i := usize(0)
+    while i < n { parent.push(Mat4::from_cols_array(rng.mat4_affine())); i = i + usize(1) }
+    i = usize(0)
+    while i < n { vv := rng.vec3(f32(-50.0), f32(50.0)); t.push(Vec3::new(vv[0], vv[1], vv[2])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { qv := rng.unit_quat(); q.push(Quat::from_xyzw(qv[0], qv[1], qv[2], qv[3])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { sv := rng.vec3(f32(0.5), f32(2.5)); sc.push(Vec3::new(sv[0], sv[1], sv[2])); i = i + usize(1) }
+    i = usize(0)
+    while i < n { vv := rng.vec3(f32(-10.0), f32(10.0)); v.push(Vec3::new(vv[0], vv[1], vv[2])); out.push(Vec3::zero()); i = i + usize(1) }
+    unsafe { skinning_pipeline(parent.as_ptr(), t.as_ptr(), q.as_ptr(), sc.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x)
+    t0 := now_ns()
+    unsafe { skinning_pipeline(parent.as_ptr(), t.as_ptr(), q.as_ptr(), sc.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+    sink_f32(out[0].x)
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { skinning_pipeline(parent.as_ptr(), t.as_ptr(), q.as_ptr(), sc.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].x)
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { skinning_pipeline(parent.as_ptr(), t.as_ptr(), q.as_ptr(), sc.as_ptr(), v.as_ptr(), out.as_mut_ptr(), n) }
+            sink_f32(out[r.bit_and(usize(16383))].x)
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (cs, ab) := sum_vec3s(&out)
+    emit_entry("skinning_pipeline", n, reps, n * usize(128), &samples, cs, ab, false)
+}
+
+pub fn bench_frustum_cull_spheres(use_soa: bool, is_last: bool) {
+    n := usize(65536)
+    pr := gen_frustum_planes_ref()
+    frustum := Frustum::from_planes(
+        Plane::new(pr[0][0], pr[0][1], pr[0][2], pr[0][3]),
+        Plane::new(pr[1][0], pr[1][1], pr[1][2], pr[1][3]),
+        Plane::new(pr[2][0], pr[2][1], pr[2][2], pr[2][3]),
+        Plane::new(pr[3][0], pr[3][1], pr[3][2], pr[3][3]),
+        Plane::new(pr[4][0], pr[4][1], pr[4][2], pr[4][3]),
+        Plane::new(pr[5][0], pr[5][1], pr[5][2], pr[5][3]),
+    )
+    soa := frustum.to_soa()
+    mut rng := Rng::new(u32(22))
+    mut spheres: []Sphere = []
+    mut i := usize(0)
+    while i < n {
+        cx := rng.range(f32(-120.0), f32(120.0))
+        cy := rng.range(f32(-80.0), f32(80.0))
+        cz := rng.range(f32(-250.0), f32(50.0))
+        rad := rng.range(f32(0.5), f32(8.0))
+        spheres.push(Sphere::new(cx, cy, cz, rad))
+        i = i + usize(1)
+    }
+    mut last_count := usize(0)
+    last_count = if use_soa {
+        unsafe { frustum_cull_spheres_soa(&soa, spheres.as_ptr(), n) }
+    } else {
+        unsafe { frustum_cull_spheres(&frustum, spheres.as_ptr(), n) }
+    }
+    sink_u64(u64(last_count))
+    t0 := now_ns()
+    last_count = if use_soa {
+        unsafe { frustum_cull_spheres_soa(&soa, spheres.as_ptr(), n) }
+    } else {
+        unsafe { frustum_cull_spheres(&frustum, spheres.as_ptr(), n) }
+    }
+    sink_u64(u64(last_count))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            last_count = if use_soa {
+                unsafe { frustum_cull_spheres_soa(&soa, spheres.as_ptr(), n) }
+            } else {
+                unsafe { frustum_cull_spheres(&frustum, spheres.as_ptr(), n) }
+            }
+            sink_u64(u64(last_count))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            last_count = if use_soa {
+                unsafe { frustum_cull_spheres_soa(&soa, spheres.as_ptr(), n) }
+            } else {
+                unsafe { frustum_cull_spheres(&frustum, spheres.as_ptr(), n) }
+            }
+            sink_u64(u64(last_count))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    emit_entry("frustum_cull_spheres", n, reps, n * usize(16) + usize(96), &samples, f64(last_count), f64(last_count), is_last)
+}
+
+pub fn bench_aabb_transform_batch() {
+    n := usize(16384)
+    mut rng := Rng::new(u32(23))
+    mut m: []Mat4 = []
+    mut bmin: []Vec3 = []
+    mut bmax: []Vec3 = []
+    mut omin: []Vec3 = []
+    mut omax: []Vec3 = []
+    mut i := usize(0)
+    while i < n { m.push(Mat4::from_cols_array(rng.mat4_affine())); i = i + usize(1) }
+    i = usize(0)
+    while i < n { vv := rng.vec3(f32(-20.0), f32(0.0)); bmin.push(Vec3::new(vv[0], vv[1], vv[2])); i = i + usize(1) }
+    i = usize(0)
+    while i < n {
+        d := rng.vec3(f32(0.5), f32(10.0))
+        bmax.push(Vec3::new(bmin[i].x + d[0], bmin[i].y + d[1], bmin[i].z + d[2]))
+        omin.push(Vec3::zero())
+        omax.push(Vec3::zero())
+        i = i + usize(1)
+    }
+    unsafe { aabb_minmax_vec3_transform_batch(m.as_ptr(), bmin.as_ptr(), bmax.as_ptr(), omin.as_mut_ptr(), omax.as_mut_ptr(), n) }
+    sink_f32(omin[0].x)
+    t0 := now_ns()
+    unsafe { aabb_minmax_vec3_transform_batch(m.as_ptr(), bmin.as_ptr(), bmax.as_ptr(), omin.as_mut_ptr(), omax.as_mut_ptr(), n) }
+    sink_f32(omin[0].x)
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { aabb_minmax_vec3_transform_batch(m.as_ptr(), bmin.as_ptr(), bmax.as_ptr(), omin.as_mut_ptr(), omax.as_mut_ptr(), n) }
+            sink_f32(omin[r.bit_and(usize(16383))].x)
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { aabb_minmax_vec3_transform_batch(m.as_ptr(), bmin.as_ptr(), bmax.as_ptr(), omin.as_mut_ptr(), omax.as_mut_ptr(), n) }
+            sink_f32(omin[r.bit_and(usize(16383))].x)
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    (s1, a1) := sum_vec3s(&omin)
+    (s2, a2) := sum_vec3s(&omax)
+    emit_entry("aabb_transform_batch", n, reps, n * usize(112), &samples, s1 + s2, a1 + a2, true)
+}
+
+// ---- SoA4 quaternion workloads (separate results_dunder_soa.json) ----
+
+pub fn bench_quat_mul_soa() {
+    n := usize(65536)
+    c4 := n / usize(4)
+    mut rng := Rng::new(u32(15))
+    mut aq: [][f32; 4] = []
+    mut bq: [][f32; 4] = []
+    mut i := usize(0)
+    while i < n { aq.push(rng.unit_quat()); i = i + usize(1) }
+    i = usize(0)
+    while i < n { bq.push(rng.unit_quat()); i = i + usize(1) }
+    mut a: []Quatx4 = []
+    mut b: []Quatx4 = []
+    mut out: []Quatx4 = []
+    i = usize(0)
+    while i < c4 {
+        k := i * usize(4)
+        a.push(Quatx4 {
+            x: F32x4::new(aq[k][0], aq[k + usize(1)][0], aq[k + usize(2)][0], aq[k + usize(3)][0]),
+            y: F32x4::new(aq[k][1], aq[k + usize(1)][1], aq[k + usize(2)][1], aq[k + usize(3)][1]),
+            z: F32x4::new(aq[k][2], aq[k + usize(1)][2], aq[k + usize(2)][2], aq[k + usize(3)][2]),
+            w: F32x4::new(aq[k][3], aq[k + usize(1)][3], aq[k + usize(2)][3], aq[k + usize(3)][3]),
+        })
+        b.push(Quatx4 {
+            x: F32x4::new(bq[k][0], bq[k + usize(1)][0], bq[k + usize(2)][0], bq[k + usize(3)][0]),
+            y: F32x4::new(bq[k][1], bq[k + usize(1)][1], bq[k + usize(2)][1], bq[k + usize(3)][1]),
+            z: F32x4::new(bq[k][2], bq[k + usize(1)][2], bq[k + usize(2)][2], bq[k + usize(3)][2]),
+            w: F32x4::new(bq[k][3], bq[k + usize(1)][3], bq[k + usize(2)][3], bq[k + usize(3)][3]),
+        })
+        out.push(Quatx4 { x: F32x4::zero(), y: F32x4::zero(), z: F32x4::zero(), w: F32x4::zero() })
+        i = i + usize(1)
+    }
+    unsafe { quatx4_mul_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    t0 := now_ns()
+    unsafe { quatx4_mul_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quatx4_mul_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quatx4_mul_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < c4 {
+        q := out[i]
+        mut lane := usize(0)
+        while lane < usize(4) {
+            x := f64(q.x.get(lane)); y := f64(q.y.get(lane)); z := f64(q.z.get(lane)); ww := f64(q.w.get(lane))
+            cs = cs + x + y + z + ww
+            ab = ab + x.abs() + y.abs() + z.abs() + ww.abs()
+            lane = lane + usize(1)
+        }
+        i = i + usize(1)
+    }
+    emit_entry("quat_mul_batch", n, reps, n * usize(48), &samples, cs, ab, false)
+}
+
+pub fn bench_quat_slerp_soa() {
+    n := usize(65536)
+    c4 := n / usize(4)
+    mut rng := Rng::new(u32(18))
+    mut aq: [][f32; 4] = []
+    mut bq: [][f32; 4] = []
+    mut ts: []f32 = []
+    mut i := usize(0)
+    while i < n { aq.push(rng.unit_quat()); i = i + usize(1) }
+    i = usize(0)
+    while i < n { bq.push(rng.unit_quat()); i = i + usize(1) }
+    i = usize(0)
+    while i < n { ts.push(rng.range(f32(0.0), f32(1.0))); i = i + usize(1) }
+    mut a: []Quatx4 = []
+    mut b: []Quatx4 = []
+    mut t: []F32x4 = []
+    mut out: []Quatx4 = []
+    i = usize(0)
+    while i < c4 {
+        k := i * usize(4)
+        a.push(Quatx4 {
+            x: F32x4::new(aq[k][0], aq[k + usize(1)][0], aq[k + usize(2)][0], aq[k + usize(3)][0]),
+            y: F32x4::new(aq[k][1], aq[k + usize(1)][1], aq[k + usize(2)][1], aq[k + usize(3)][1]),
+            z: F32x4::new(aq[k][2], aq[k + usize(1)][2], aq[k + usize(2)][2], aq[k + usize(3)][2]),
+            w: F32x4::new(aq[k][3], aq[k + usize(1)][3], aq[k + usize(2)][3], aq[k + usize(3)][3]),
+        })
+        b.push(Quatx4 {
+            x: F32x4::new(bq[k][0], bq[k + usize(1)][0], bq[k + usize(2)][0], bq[k + usize(3)][0]),
+            y: F32x4::new(bq[k][1], bq[k + usize(1)][1], bq[k + usize(2)][1], bq[k + usize(3)][1]),
+            z: F32x4::new(bq[k][2], bq[k + usize(1)][2], bq[k + usize(2)][2], bq[k + usize(3)][2]),
+            w: F32x4::new(bq[k][3], bq[k + usize(1)][3], bq[k + usize(2)][3], bq[k + usize(3)][3]),
+        })
+        t.push(F32x4::new(ts[k], ts[k + usize(1)], ts[k + usize(2)], ts[k + usize(3)]))
+        out.push(Quatx4 { x: F32x4::zero(), y: F32x4::zero(), z: F32x4::zero(), w: F32x4::zero() })
+        i = i + usize(1)
+    }
+    unsafe { quatx4_slerp_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), t.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    t0 := now_ns()
+    unsafe { quatx4_slerp_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), t.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quatx4_slerp_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), t.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { quatx4_slerp_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), t.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        samples[s] = f64(now_ns() - st) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < c4 {
+        q := out[i]
+        mut lane := usize(0)
+        while lane < usize(4) {
+            x := f64(q.x.get(lane)); y := f64(q.y.get(lane)); z := f64(q.z.get(lane)); ww := f64(q.w.get(lane))
+            cs = cs + x + y + z + ww
+            ab = ab + x.abs() + y.abs() + z.abs() + ww.abs()
+            lane = lane + usize(1)
+        }
+        i = i + usize(1)
+    }
+    emit_entry("quat_slerp_batch", n, reps, n * usize(52), &samples, cs, ab, false)
+}

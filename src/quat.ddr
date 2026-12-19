@@ -1,0 +1,1071 @@
+// Pure-Dunder 2.8.0 quaternions (Quat), dual quaternions (DualQuat), and high-ILP batch kernels.
+// Layout: [x, y, z, w] (16B aligned). Hamilton product: a * b applies b first, then a.
+// Zero-libm minimax slerp: ACOS_C7 + SIN_C9 (< 4e-7 err), fast ACOS_C5 + SIN_C7 (< 9e-6 err).
+capability unsafe
+
+import std.math as math
+import std.simd.{ F32x4, U8x16, V128 }
+import .internal.{
+    acos_c5,
+    acos_c7,
+    f32x4_dot4,
+    f32x4_dot4_splat,
+    rsqrt_exact,
+    rsqrt_exact_x4,
+    rsqrt_nr1,
+    select_f32x4,
+    sign_expand_mask,
+    sign_flip,
+    sign_mask,
+    sin_c7_x4,
+    sin_c9_x4,
+    splat_w,
+    splat_x,
+    splat_y,
+    splat_z,
+    swizzle_wzyx,
+    swizzle_yxwz,
+    swizzle_yzxw,
+    swizzle_zwxy,
+    swizzle_zxyw,
+    zero_w,
+}
+import .mat.{ Mat3A, Mat4, quat_v_to_cols }
+import .vec.{ Vec3, Vec3A }
+
+// Clamp cosine to [-1, 1] so rounding ULPs past unit length never yield NaN.
+@inline(always)
+@thread_safe
+fn unit_clamp(v: f32) -> f32 {
+    v.max(f32(-1.0)).min(f32(1.0))
+}
+
+// Balanced-tree Hamilton product on F32x4 [x, y, z, w]: (t0 + t1) + (t2 + t3).
+// Cuts FP dependency depth from 4 sequential fmla ops to 3 (fmul + fadd + fadd).
+@inline(always)
+@thread_safe
+fn quat_mul_f32x4_tree(a: F32x4, b: F32x4) -> F32x4 {
+    t0 := a.mul(splat_w(b))
+    t1 := sign_flip(
+        swizzle_wzyx(a),
+        V128::new(u32(0), u32(0), u32(0x8000_0000), u32(0x8000_0000)),
+    ).mul(splat_x(b))
+    t2 := sign_flip(
+        swizzle_zwxy(a),
+        V128::new(u32(0x8000_0000), u32(0), u32(0), u32(0x8000_0000)),
+    ).mul(splat_y(b))
+    t3 := sign_flip(
+        swizzle_yxwz(a),
+        V128::new(u32(0), u32(0x8000_0000), u32(0), u32(0x8000_0000)),
+    ).mul(splat_z(b))
+    t0.add(t1).add(t2.add(t3))
+}
+
+// Two-cross Rodrigues rotation on F32x4 (reuses swizzled q across both crosses).
+@inline(always)
+@thread_safe
+fn quat_rotate_f32x4_inner(q: F32x4, v: F32x4) -> F32x4 {
+    qw := splat_w(q)
+    q1 := swizzle_yzxw(q)
+    q2 := swizzle_zxyw(q)
+    c1 := q1.mul_add(swizzle_zxyw(v), q2.mul(swizzle_yzxw(v)).neg())
+    t := c1.add(c1)
+    c2 := q1.mul_add(swizzle_zxyw(t), q2.mul(swizzle_yzxw(t)).neg())
+    qw.mul_add(t, v).add(c2)
+}
+
+// SoA4 branchless Hamilton product (zero shuffles, zero sign masks).
+@inline(always)
+@thread_safe
+fn quat4_mul_soa(
+    ax: F32x4, ay: F32x4, az: F32x4, aw: F32x4,
+    bx: F32x4, by: F32x4, bz: F32x4, bw: F32x4,
+) -> (F32x4, F32x4, F32x4, F32x4) {
+    ox := aw.mul(bx).add(ax.mul(bw)).add(ay.mul(bz).sub(az.mul(by)))
+    oy := aw.mul(by).sub(ax.mul(bz)).add(ay.mul(bw).add(az.mul(bx)))
+    oz := aw.mul(bz).add(ax.mul(by)).add(az.mul(bw).sub(ay.mul(bx)))
+    ow := aw.mul(bw).sub(ax.mul(bx)).sub(ay.mul(by).add(az.mul(bz)))
+    (ox, oy, oz, ow)
+}
+
+// ---- Quat (16B, [x, y, z, w]) ----
+
+@repr(C, align(16))
+pub struct Quat {
+    v: F32x4,
+}
+
+impl Quat {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { v: F32x4::new(x, y, z, w) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_xyzw(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { v: F32x4::new(x, y, z, w) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn identity() -> Self {
+        Self { v: F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_f32x4(v: F32x4) -> Self { Self { v: v } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_f32x4(&self) -> F32x4 { self.v }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_array(a: [f32; 4]) -> Self {
+        Self { v: F32x4::new(a[0], a[1], a[2], a[3]) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_array(&self) -> [f32; 4] {
+        v := self.v
+        [v.get(usize(0)), v.get(usize(1)), v.get(usize(2)), v.get(usize(3))]
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn x(&self) -> f32 { self.v.get(usize(0)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn y(&self) -> f32 { self.v.get(usize(1)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn z(&self) -> f32 { self.v.get(usize(2)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn w(&self) -> f32 { self.v.get(usize(3)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> f32 {
+        f32x4_dot4(self.v, other.v)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> f32 {
+        f32x4_dot4(self.v, self.v)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> f32 {
+        self.length_sq().sqrt()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        l2 := f32x4_dot4_splat(self.v, self.v)
+        Self { v: self.v.mul(rsqrt_exact_x4(l2)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_identity(&self) -> Self {
+        l2 := f32x4_dot4(self.v, self.v)
+        if l2 == f32(0.0) || !l2.is_finite() { return Self::identity() }
+        Self { v: self.v.mul(F32x4::splat(rsqrt_exact(l2))) }
+    }
+
+    // Opt-in approximate normalize (1 NR step Lomont rsqrt; ~1.75e-3 max relative error).
+    @inline(always)
+    @thread_safe
+    pub fn normalize_fast(&self) -> Self {
+        l2 := f32x4_dot4(self.v, self.v)
+        Self { v: self.v.mul(F32x4::splat(rsqrt_nr1(l2))) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn conjugate(&self) -> Self {
+        Self {
+            v: sign_flip(
+                self.v,
+                V128::new(u32(0x8000_0000), u32(0x8000_0000), u32(0x8000_0000), u32(0)),
+            ),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn inverse(&self) -> Self {
+        l2 := f32x4_dot4(self.v, self.v)
+        if l2 == f32(0.0) || !l2.is_finite() { return Self::identity() }
+        inv := f32(1.0) / l2
+        Self::from_f32x4(self.conjugate().v.mul(F32x4::splat(inv)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn neg(&self) -> Self {
+        Self { v: sign_flip(self.v, sign_mask()) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, b: Self) -> Self {
+        Self { v: quat_mul_f32x4_tree(self.v, b.v) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn rotate_vec3(&self, v: Vec3) -> Vec3 {
+        res := quat_rotate_f32x4_inner(self.v, F32x4::new(v.x, v.y, v.z, f32(0.0)))
+        Vec3::new(res.get(usize(0)), res.get(usize(1)), res.get(usize(2)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn rotate_vec3a(&self, v: Vec3A) -> Vec3A {
+        Vec3A::from_f32x4(zero_w(quat_rotate_f32x4_inner(self.v, zero_w(v.v))))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn rotate_f32x4(&self, v: F32x4) -> F32x4 {
+        quat_rotate_f32x4_inner(self.v, v)
+    }
+
+    // Right-handed rotation of angle radians about axis (zero axis -> identity).
+    @inline(always)
+    @thread_safe
+    pub fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
+        l := axis.length()
+        if l == f32(0.0) { return Self::identity() }
+        h := angle * f32(0.5)
+        s := h.sin() / l
+        Self { v: F32x4::new(axis.x * s, axis.y * s, axis.z * s, h.cos()) }
+    }
+
+    // Storm rotation order: Ry(yaw) * Rx(pitch) * Rz(roll).
+    @inline(always)
+    @thread_safe
+    pub fn from_euler_yxz(pitch: f32, yaw: f32, roll: f32) -> Self {
+        hp := pitch * f32(0.5)
+        hy := yaw * f32(0.5)
+        hr := roll * f32(0.5)
+        sp := hp.sin()
+        cp := hp.cos()
+        sy := hy.sin()
+        cy := hy.cos()
+        sr := hr.sin()
+        cr := hr.cos()
+        Self {
+            v: F32x4::new(
+                sp * cy * cr + cp * sy * sr,
+                cp * sy * cr - sp * cy * sr,
+                cp * cy * sr - sp * sy * cr,
+                cp * cy * cr + sp * sy * sr,
+            ),
+        }
+    }
+
+    // Inverse of from_euler_yxz -> (pitch, yaw, roll).
+    @inline(always)
+    @thread_safe
+    pub fn to_euler_yxz(&self) -> Vec3 {
+        n := self.normalize_or_identity()
+        x := n.x()
+        y := n.y()
+        z := n.z()
+        w := n.w()
+        sp := f64(unit_clamp(f32(2.0) * (x * w - y * z)))
+        pitch := math.atan2(sp, (1.0 - sp * sp).sqrt())
+        yaw := math.atan2(f64(f32(2.0) * (x * z + y * w)), f64(f32(1.0) - f32(2.0) * (x * x + y * y)))
+        roll := math.atan2(f64(f32(2.0) * (x * y + z * w)), f64(f32(1.0) - f32(2.0) * (x * x + z * z)))
+        Vec3::new(f32(pitch), f32(yaw), f32(roll))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_rotation_x(angle: f32) -> Self {
+        h := angle * f32(0.5)
+        Self { v: F32x4::new(h.sin(), f32(0.0), f32(0.0), h.cos()) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_rotation_y(angle: f32) -> Self {
+        h := angle * f32(0.5)
+        Self { v: F32x4::new(f32(0.0), h.sin(), f32(0.0), h.cos()) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_rotation_z(angle: f32) -> Self {
+        h := angle * f32(0.5)
+        Self { v: F32x4::new(f32(0.0), f32(0.0), h.sin(), h.cos()) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_mat4(&self) -> Mat4 {
+        (c0, c1, c2) := quat_v_to_cols(self.v)
+        Mat4::from_cols(c0, c1, c2, F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_mat3a(&self) -> Mat3A {
+        (c0, c1, c2) := quat_v_to_cols(self.v)
+        Mat3A::from_cols_f32x4(c0, c1, c2)
+    }
+
+    // Shepperd's method from orthonormal upper-left 3x3 of a column-major Mat4.
+    @inline(always)
+    @thread_safe
+    pub fn from_mat4(m: &Mat4) -> Self {
+        Self::from_basis_cols(m.c0, m.c1, m.c2)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_mat3a(m: &Mat3A) -> Self {
+        Self::from_basis_cols(m.c0, m.c1, m.c2)
+    }
+
+    @inline(always)
+    @thread_safe
+    fn from_basis_cols(c0: F32x4, c1: F32x4, c2: F32x4) -> Self {
+        m00 := c0.get(usize(0))
+        m10 := c0.get(usize(1))
+        m20 := c0.get(usize(2))
+        m01 := c1.get(usize(0))
+        m11 := c1.get(usize(1))
+        m21 := c1.get(usize(2))
+        m02 := c2.get(usize(0))
+        m12 := c2.get(usize(1))
+        m22 := c2.get(usize(2))
+
+        trace := m00 + m11 + m22
+        if trace > f32(0.0) {
+            s := (trace + f32(1.0)).sqrt() * f32(2.0)
+            return Self::new((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, f32(0.25) * s).normalize_or_identity()
+        }
+        if m00 > m11 && m00 > m22 {
+            s := (f32(1.0) + m00 - m11 - m22).sqrt() * f32(2.0)
+            return Self::new(f32(0.25) * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).normalize_or_identity()
+        }
+        if m11 > m22 {
+            s := (f32(1.0) + m11 - m00 - m22).sqrt() * f32(2.0)
+            return Self::new((m01 + m10) / s, f32(0.25) * s, (m12 + m21) / s, (m02 - m20) / s).normalize_or_identity()
+        }
+        s := (f32(1.0) + m22 - m00 - m11).sqrt() * f32(2.0)
+        Self::new((m02 + m20) / s, (m12 + m21) / s, f32(0.25) * s, (m10 - m01) / s).normalize_or_identity()
+    }
+
+    // Shortest-path normalized linear interpolation.
+    @inline(always)
+    @thread_safe
+    pub fn nlerp(&self, other: Self, t: f32) -> Self {
+        a := self.v
+        b0 := other.v
+        d := f32x4_dot4_splat(a, b0)
+        b := select_f32x4(sign_expand_mask(d), b0.neg(), b0)
+        r := F32x4::splat(t).mul_add(b.sub(a), a)
+        Self { v: r }.normalize_or_identity()
+    }
+
+    // Zero-libm shortest-arc slerp (ACOS_C7 + dual-lane SIN_C9, verified < 3.71e-7 f32 error).
+    // Assumes unit quaternion inputs.
+    @inline(always)
+    @thread_safe
+    pub fn slerp(&self, other: Self, t: f32) -> Self {
+        a := self.v
+        mut b := other.v
+        mut d := f32x4_dot4(a, b)
+        if d < f32(0.0) {
+            d = -d
+            b = sign_flip(b, sign_mask())
+        }
+        if d > f32(0.9995) {
+            r := F32x4::splat(t).mul_add(b.sub(a), a)
+            l2 := f32x4_dot4_splat(r, r)
+            return Self { v: r.mul(rsqrt_exact_x4(l2)) }
+        }
+        if d > f32(1.0) { d = f32(1.0) }
+        theta := acos_c7(d)
+        ang := F32x4::new((f32(1.0) - t) * theta, t * theta, f32(0.0), f32(0.0))
+        sn := sin_c9_x4(ang)
+        inv_sin := f32(1.0) / ((f32(1.0) - d) * (f32(1.0) + d)).sqrt()
+        w := sn.mul(F32x4::splat(inv_sin))
+        Self { v: splat_y(w).mul_add(b, splat_x(w).mul(a)) }
+    }
+
+    // Zero-libm fast shortest-arc slerp (ACOS_C5 + SIN_C7, verified < 8.96e-6 f32 error).
+    // Assumes unit quaternion inputs.
+    @inline(always)
+    @thread_safe
+    pub fn slerp_fast(&self, other: Self, t: f32) -> Self {
+        a := self.v
+        mut b := other.v
+        mut d := f32x4_dot4(a, b)
+        if d < f32(0.0) {
+            d = -d
+            b = sign_flip(b, sign_mask())
+        }
+        if d > f32(0.9995) {
+            r := F32x4::splat(t).mul_add(b.sub(a), a)
+            l2 := f32x4_dot4_splat(r, r)
+            return Self { v: r.mul(rsqrt_exact_x4(l2)) }
+        }
+        if d > f32(1.0) { d = f32(1.0) }
+        theta := acos_c5(d)
+        ang := F32x4::new((f32(1.0) - t) * theta, t * theta, f32(0.0), f32(0.0))
+        sn := sin_c7_x4(ang)
+        inv_sin := f32(1.0) / ((f32(1.0) - d) * (f32(1.0) + d)).sqrt()
+        w := sn.mul(F32x4::splat(inv_sin))
+        Self { v: splat_y(w).mul_add(b, splat_x(w).mul(a)) }
+    }
+
+    // Double-cover-aware approximate equality (treats q and -q as identical orientations).
+    @inline(always)
+    @thread_safe
+    pub fn approx_eq(&self, other: Self, eps: f32) -> bool {
+        dp := self.v.sub(other.v).abs()
+        dm := self.v.add(other.v).abs()
+        same := dp.get(usize(0)) <= eps && dp.get(usize(1)) <= eps &&
+            dp.get(usize(2)) <= eps && dp.get(usize(3)) <= eps
+        anti := dm.get(usize(0)) <= eps && dm.get(usize(1)) <= eps &&
+            dm.get(usize(2)) <= eps && dm.get(usize(3)) <= eps
+        same || anti
+    }
+}
+
+// ---- DualQuat (32B, Storm-compatible rigid blend skinning) ----
+
+@repr(C, align(16))
+pub struct DualQuat {
+    real: Quat,
+    dual: Quat,
+}
+
+impl DualQuat {
+    @inline(always)
+    @thread_safe
+    pub fn identity() -> Self {
+        Self { real: Quat::identity(), dual: Quat::from_f32x4(F32x4::zero()) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn new(real: Quat, dual: Quat) -> Self {
+        Self { real: real, dual: dual }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_rotation_translation(q: Quat, t: Vec3) -> Self {
+        nq := q.normalize_or_identity()
+        pq := quat_mul_f32x4_tree(F32x4::new(t.x, t.y, t.z, f32(0.0)), nq.v)
+        Self { real: nq, dual: Quat::from_f32x4(pq.mul(F32x4::splat(f32(0.5)))) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_mat4(m: &Mat4) -> Self {
+        ax := Vec3A::from_f32x4(zero_w(m.c0)).normalize_or_zero()
+        ay := Vec3A::from_f32x4(zero_w(m.c1)).normalize_or_zero()
+        az := Vec3A::from_f32x4(zero_w(m.c2)).normalize_or_zero()
+        rx := if ax.length_sq() > f32(0.0) { ax.v } else { F32x4::new(f32(1.0), f32(0.0), f32(0.0), f32(0.0)) }
+        ry := if ay.length_sq() > f32(0.0) { ay.v } else { F32x4::new(f32(0.0), f32(1.0), f32(0.0), f32(0.0)) }
+        rz := if az.length_sq() > f32(0.0) { az.v } else { F32x4::new(f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+        q := Quat::from_basis_cols(rx, ry, rz)
+        t := Vec3::new(m.c3.get(usize(0)), m.c3.get(usize(1)), m.c3.get(usize(2)))
+        Self::from_rotation_translation(q, t)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        r := self.real.v
+        d := self.dual.v
+        l2 := f32x4_dot4(r, r)
+        if l2 <= f32(1.0e-24) || !l2.is_finite() { return Self::identity() }
+        inv := F32x4::splat(rsqrt_exact(l2))
+        nr := r.mul(inv)
+        nd0 := d.mul(inv)
+        // Project out dual component parallel to real so translation stays pure.
+        k := f32x4_dot4_splat(nr, nd0)
+        nd := nd0.sub(k.mul(nr))
+        Self { real: Quat::from_f32x4(nr), dual: Quat::from_f32x4(nd) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn translation(&self) -> Vec3 {
+        p := quat_mul_f32x4_tree(self.dual.v, self.real.conjugate().v).mul(F32x4::splat(f32(2.0)))
+        Vec3::new(p.get(usize(0)), p.get(usize(1)), p.get(usize(2)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        self.real.rotate_vec3(p).add(self.translation())
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn transform_dir(&self, v: Vec3) -> Vec3 {
+        self.real.rotate_vec3(v)
+    }
+
+    // 4-influence dual-quaternion linear blend with shortest-hemisphere alignment.
+    @thread_safe
+    pub unsafe fn blend4(
+        palette: *const DualQuat,
+        palette_len: usize,
+        joints: [i32; 4],
+        weights: [f32; 4],
+    ) -> Self {
+        mut pivot := F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0))
+        mut has_pivot := false
+        mut rs := F32x4::zero()
+        mut ds := F32x4::zero()
+
+        for k in 0..4 {
+            w := weights[k]
+            ji := joints[k]
+            if w == f32(0.0) || ji < 0 || usize(ji) >= palette_len { continue }
+            dq := palette.add(usize(ji)).read()
+            rv := dq.real.v
+            dv := dq.dual.v
+            if !has_pivot {
+                pivot = rv
+                has_pivot = true
+            }
+            s := if f32x4_dot4(pivot, rv) < f32(0.0) { -w } else { w }
+            sv := F32x4::splat(s)
+            rs = sv.mul_add(rv, rs)
+            ds = sv.mul_add(dv, ds)
+        }
+        if !has_pivot { return Self::identity() }
+        Self { real: Quat::from_f32x4(rs), dual: Quat::from_f32x4(ds) }.normalize()
+    }
+
+    @thread_safe
+    pub fn blend4_slice(palette: &[]DualQuat, joints: [i32; 4], weights: [f32; 4]) -> Self {
+        mut pivot := F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0))
+        mut has_pivot := false
+        mut rs := F32x4::zero()
+        mut ds := F32x4::zero()
+
+        for k in 0..4 {
+            w := weights[k]
+            ji := joints[k]
+            if w == f32(0.0) || ji < 0 || usize(ji) >= usize(palette.len) { continue }
+            dq := &palette[ji]
+            rv := dq.real.v
+            dv := dq.dual.v
+            if !has_pivot {
+                pivot = rv
+                has_pivot = true
+            }
+            s := if f32x4_dot4(pivot, rv) < f32(0.0) { -w } else { w }
+            sv := F32x4::splat(s)
+            rs = sv.mul_add(rv, rs)
+            ds = sv.mul_add(dv, ds)
+        }
+        if !has_pivot { return Self::identity() }
+        Self { real: Quat::from_f32x4(rs), dual: Quat::from_f32x4(ds) }.normalize()
+    }
+}
+
+// ---- High-ILP Batch & Latency-Chain Kernels ----
+
+// Dependent quaternion chain: acc = identity; for i in 0..count: acc = acc * table[i & mask].
+// Uses a-broadcast so sign-flip XOR runs on b (off the critical path of a!) + balanced tree depth 3.
+@thread_safe
+pub unsafe fn quat_mul_chain_table(table: *const Quat, mask: usize, count: usize) -> Quat {
+    mut a := F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0))
+    m1 := V128::new(u32(0), u32(0x8000_0000), u32(0), u32(0x8000_0000))
+    m2 := V128::new(u32(0), u32(0), u32(0x8000_0000), u32(0x8000_0000))
+    m3 := V128::new(u32(0x8000_0000), u32(0), u32(0), u32(0x8000_0000))
+    s_wzyx := U8x16::from_bytes([
+        u8(12), u8(13), u8(14), u8(15), u8(8), u8(9), u8(10), u8(11),
+        u8(4), u8(5), u8(6), u8(7), u8(0), u8(1), u8(2), u8(3),
+        ])
+    s_zwxy := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15),
+        u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7),
+        ])
+    s_yxwz := U8x16::from_bytes([
+        u8(4), u8(5), u8(6), u8(7), u8(0), u8(1), u8(2), u8(3),
+        u8(12), u8(13), u8(14), u8(15), u8(8), u8(9), u8(10), u8(11),
+        ])
+    base := table.cast<f32>()
+    mut i := usize(0)
+
+    while i < count {
+        bv := F32x4::load_unaligned(base.add(i.bit_and(mask).shl(2)))
+        bu := U8x16::from_v128(bv.to_v128())
+        b1 := F32x4::from_v128(bu.swizzle(s_wzyx).to_v128().bit_xor(m1))
+        b2 := F32x4::from_v128(bu.swizzle(s_zwxy).to_v128().bit_xor(m2))
+        b3 := F32x4::from_v128(bu.swizzle(s_yxwz).to_v128().bit_xor(m3))
+
+        au := U8x16::from_v128(a.to_v128())
+        aw := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+            u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+            ])).to_v128())
+        ax := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3),
+            u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3),
+            ])).to_v128())
+        ay := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7),
+            u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7),
+            ])).to_v128())
+        az := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11),
+            u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11),
+            ])).to_v128())
+
+        t0 := bv.mul(aw)
+        t1 := b1.mul(ax)
+        t2 := b2.mul(ay)
+        t3 := b3.mul(az)
+        a = t0.add(t1).add(t2.add(t3))
+        i = i + usize(1)
+    }
+    Quat { v: a }
+}
+
+// Sequential quaternion multiply chain: acc = identity; for i in 0..count: acc = acc * qs[i].
+@thread_safe
+pub unsafe fn quat_mul_chain(qs: *const Quat, count: usize) -> Quat {
+    mut a := F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0))
+    m1 := V128::new(u32(0), u32(0x8000_0000), u32(0), u32(0x8000_0000))
+    m2 := V128::new(u32(0), u32(0), u32(0x8000_0000), u32(0x8000_0000))
+    m3 := V128::new(u32(0x8000_0000), u32(0), u32(0), u32(0x8000_0000))
+    s_wzyx := U8x16::from_bytes([
+        u8(12), u8(13), u8(14), u8(15), u8(8), u8(9), u8(10), u8(11),
+        u8(4), u8(5), u8(6), u8(7), u8(0), u8(1), u8(2), u8(3),
+        ])
+    s_zwxy := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15),
+        u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7),
+        ])
+    s_yxwz := U8x16::from_bytes([
+        u8(4), u8(5), u8(6), u8(7), u8(0), u8(1), u8(2), u8(3),
+        u8(12), u8(13), u8(14), u8(15), u8(8), u8(9), u8(10), u8(11),
+        ])
+    mut pb := qs.cast<f32>()
+    mut i := usize(0)
+
+    while i < count {
+        bv := F32x4::load_unaligned(pb)
+        bu := U8x16::from_v128(bv.to_v128())
+        b1 := F32x4::from_v128(bu.swizzle(s_wzyx).to_v128().bit_xor(m1))
+        b2 := F32x4::from_v128(bu.swizzle(s_zwxy).to_v128().bit_xor(m2))
+        b3 := F32x4::from_v128(bu.swizzle(s_yxwz).to_v128().bit_xor(m3))
+
+        au := U8x16::from_v128(a.to_v128())
+        aw := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+            u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+            ])).to_v128())
+        ax := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3),
+            u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3),
+            ])).to_v128())
+        ay := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7),
+            u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7),
+            ])).to_v128())
+        az := F32x4::from_v128(au.swizzle(U8x16::from_bytes([
+            u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11),
+            u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11),
+            ])).to_v128())
+
+        t0 := bv.mul(aw)
+        t1 := b1.mul(ax)
+        t2 := b2.mul(ay)
+        t3 := b3.mul(az)
+        a = t0.add(t1).add(t2.add(t3))
+        pb = pb.add(usize(4))
+        i = i + usize(1)
+    }
+    Quat { v: a }
+}
+
+// 2x unrolled batch Hamilton product using direct inline a-broadcast tbl.16b + tree (0 bl, 0 v18, 0 spills).
+@thread_safe
+pub unsafe fn quat_mul_batch(a: *const Quat, b: *const Quat, out: *mut Quat, count: usize) {
+    m1 := V128::new(u32(0), u32(0x8000_0000), u32(0), u32(0x8000_0000))
+    m2 := V128::new(u32(0), u32(0), u32(0x8000_0000), u32(0x8000_0000))
+    m3 := V128::new(u32(0x8000_0000), u32(0), u32(0), u32(0x8000_0000))
+    s_wzyx := U8x16::from_bytes([
+        u8(12), u8(13), u8(14), u8(15), u8(8), u8(9), u8(10), u8(11),
+        u8(4), u8(5), u8(6), u8(7), u8(0), u8(1), u8(2), u8(3),
+        ])
+    s_zwxy := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15),
+        u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7),
+        ])
+    s_yxwz := U8x16::from_bytes([
+        u8(4), u8(5), u8(6), u8(7), u8(0), u8(1), u8(2), u8(3),
+        u8(12), u8(13), u8(14), u8(15), u8(8), u8(9), u8(10), u8(11),
+        ])
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+
+    while i + usize(1) < count {
+        bv0 := F32x4::load_unaligned(pb)
+        bu0 := U8x16::from_v128(bv0.to_v128())
+        bv0.mul(F32x4::splat(pa.add(usize(3)).read()))
+            .add(F32x4::from_v128(bu0.swizzle(s_wzyx).to_v128().bit_xor(m1)).mul(F32x4::splat(pa.read())))
+            .add(
+                F32x4::from_v128(bu0.swizzle(s_zwxy).to_v128().bit_xor(m2)).mul(F32x4::splat(pa.add(usize(1)).read()))
+                    .add(F32x4::from_v128(bu0.swizzle(s_yxwz).to_v128().bit_xor(m3)).mul(F32x4::splat(pa.add(usize(2)).read()))),
+            )
+            .store_unaligned(po)
+
+        bv1 := F32x4::load_unaligned(pb.add(usize(4)))
+        bu1 := U8x16::from_v128(bv1.to_v128())
+        bv1.mul(F32x4::splat(pa.add(usize(7)).read()))
+            .add(F32x4::from_v128(bu1.swizzle(s_wzyx).to_v128().bit_xor(m1)).mul(F32x4::splat(pa.add(usize(4)).read())))
+            .add(
+                F32x4::from_v128(bu1.swizzle(s_zwxy).to_v128().bit_xor(m2)).mul(F32x4::splat(pa.add(usize(5)).read()))
+                    .add(F32x4::from_v128(bu1.swizzle(s_yxwz).to_v128().bit_xor(m3)).mul(F32x4::splat(pa.add(usize(6)).read()))),
+            )
+            .store_unaligned(po.add(usize(4)))
+
+        pa = pa.add(usize(8))
+        pb = pb.add(usize(8))
+        po = po.add(usize(8))
+        i = i + usize(2)
+    }
+
+    while i < count {
+        bv := F32x4::load_unaligned(pb)
+        bu := U8x16::from_v128(bv.to_v128())
+        bv.mul(F32x4::splat(pa.add(usize(3)).read()))
+            .add(F32x4::from_v128(bu.swizzle(s_wzyx).to_v128().bit_xor(m1)).mul(F32x4::splat(pa.read())))
+            .add(
+                F32x4::from_v128(bu.swizzle(s_zwxy).to_v128().bit_xor(m2)).mul(F32x4::splat(pa.add(usize(1)).read()))
+                    .add(F32x4::from_v128(bu.swizzle(s_yxwz).to_v128().bit_xor(m3)).mul(F32x4::splat(pa.add(usize(2)).read()))),
+            )
+            .store_unaligned(po)
+        pa = pa.add(usize(4))
+        pb = pb.add(usize(4))
+        po = po.add(usize(4))
+        i = i + usize(1)
+    }
+}
+
+// 4-quat SIMD batch quaternion normalize (pairwise dot4 + 1x fsqrt.4s/fdiv.4s, 0 bl, 0 spills).
+@thread_safe
+pub unsafe fn quat_normalize_batch(in_q: *const Quat, out: *mut Quat, count: usize) {
+    ones := F32x4::splat(f32(1.0))
+    one := f32(1.0)
+    zwxy_m := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15),
+        u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7),
+        ])
+    e0_m := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    e1_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    e2_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255)])
+    e3_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3)])
+    o0_m := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    o1_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    o2_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255)])
+    o3_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7)])
+    sx_m := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3)])
+    sy_m := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7)])
+    sz_m := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11)])
+    sw_m := U8x16::from_bytes([u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15)])
+    mut pi := in_q.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+
+    while i + usize(3) < count {
+        q0 := F32x4::load_unaligned(pi)
+        q1 := F32x4::load_unaligned(pi.add(usize(4)))
+        q2 := F32x4::load_unaligned(pi.add(usize(8)))
+        q3 := F32x4::load_unaligned(pi.add(usize(12)))
+
+        s0 := q0.mul(q0)
+        p0 := U8x16::from_v128(s0.add(F32x4::from_v128(U8x16::from_v128(s0.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+        s1 := q1.mul(q1)
+        p1 := U8x16::from_v128(s1.add(F32x4::from_v128(U8x16::from_v128(s1.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+        s2 := q2.mul(q2)
+        p2 := U8x16::from_v128(s2.add(F32x4::from_v128(U8x16::from_v128(s2.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+        s3 := q3.mul(q3)
+        p3 := U8x16::from_v128(s3.add(F32x4::from_v128(U8x16::from_v128(s3.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+
+        ev := F32x4::from_v128(
+            p0.swizzle(e0_m).to_v128().bit_or(p1.swizzle(e1_m).to_v128())
+                .bit_or(p2.swizzle(e2_m).to_v128().bit_or(p3.swizzle(e3_m).to_v128())),
+        )
+        od := F32x4::from_v128(
+            p0.swizzle(o0_m).to_v128().bit_or(p1.swizzle(o1_m).to_v128())
+                .bit_or(p2.swizzle(o2_m).to_v128().bit_or(p3.swizzle(o3_m).to_v128())),
+        )
+        inv := U8x16::from_v128(ones.div(ev.add(od).sqrt()).to_v128())
+        q0.mul(F32x4::from_v128(inv.swizzle(sx_m).to_v128())).store_unaligned(po)
+        q1.mul(F32x4::from_v128(inv.swizzle(sy_m).to_v128())).store_unaligned(po.add(usize(4)))
+        q2.mul(F32x4::from_v128(inv.swizzle(sz_m).to_v128())).store_unaligned(po.add(usize(8)))
+        q3.mul(F32x4::from_v128(inv.swizzle(sw_m).to_v128())).store_unaligned(po.add(usize(12)))
+
+        pi = pi.add(usize(16))
+        po = po.add(usize(16))
+        i = i + usize(4)
+    }
+
+    while i < count {
+        x := pi.read()
+        y := pi.add(usize(1)).read()
+        z := pi.add(usize(2)).read()
+        w := pi.add(usize(3)).read()
+        inv := one / (x * x + y * y + z * z + w * w).sqrt()
+        po.write(x * inv)
+        po.add(usize(1)).write(y * inv)
+        po.add(usize(2)).write(z * inv)
+        po.add(usize(3)).write(w * inv)
+        pi = pi.add(usize(4))
+        po = po.add(usize(4))
+        i = i + usize(1)
+    }
+}
+
+// Clean 1x scalar two-cross Rodrigues rotation on packed 12B Vec3 (<= 10 live FP regs, 0 bl, 0 spills).
+@thread_safe
+pub unsafe fn quat_rotate_vec3_batch(q: *const Quat, v: *const Vec3, out: *mut Vec3, count: usize) {
+    mut pq := q.cast<f32>()
+    mut pv := v.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+
+    while i < count {
+        qx := pq.read()
+        qy := pq.add(usize(1)).read()
+        qz := pq.add(usize(2)).read()
+        qw := pq.add(usize(3)).read()
+        vx := pv.read()
+        vy := pv.add(usize(1)).read()
+        vz := pv.add(usize(2)).read()
+
+        tx := (qy * vz - qz * vy) * f32(2.0)
+        ty := (qz * vx - qx * vz) * f32(2.0)
+        tz := (qx * vy - qy * vx) * f32(2.0)
+
+        po.write(vx + qw * tx + (qy * tz - qz * ty))
+        po.add(usize(1)).write(vy + qw * ty + (qz * tx - qx * tz))
+        po.add(usize(2)).write(vz + qw * tz + (qx * ty - qy * tx))
+
+        pq = pq.add(usize(4))
+        pv = pv.add(usize(3))
+        po = po.add(usize(3))
+        i = i + usize(1)
+    }
+}
+
+// 4-wide AoS zero-libm minimax slerp: pairwise dot4 + Estrin depth-3 ACOS_C7/SIN_C9 + movemask fast-skip.
+@thread_safe
+pub unsafe fn quat_slerp_batch(
+    a: *const Quat,
+    b: *const Quat,
+    t: *const f32,
+    out: *mut Quat,
+    count: usize,
+) {
+    one := F32x4::splat(f32(1.0))
+    zv := F32x4::zero()
+    sgn_m := V128::splat_u32(u32(0x8000_0000))
+    thr_v := F32x4::splat(f32(0.9995))
+    zwxy_m := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15),
+        u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7),
+        ])
+    e0_m := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    e1_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    e2_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255)])
+    e3_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3)])
+    o0_m := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    o1_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    o2_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255)])
+    o3_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7)])
+    sx_m := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3)])
+    sy_m := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7)])
+    sz_m := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11)])
+    sw_m := U8x16::from_bytes([u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15)])
+    sc0 := F32x4::splat(f32(0.9999999768))
+    sc1 := F32x4::splat(f32(-0.1666664775))
+    sc2 := F32x4::splat(f32(0.0083329016))
+    sc3 := F32x4::splat(f32(-0.0001980100))
+    sc4 := F32x4::splat(f32(0.0000025907))
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut pt := t
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+
+    while i + usize(3) < count {
+        d0 := F32x4::load_unaligned(pa).mul(F32x4::load_unaligned(pb))
+        p0 := U8x16::from_v128(d0.add(F32x4::from_v128(U8x16::from_v128(d0.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+        d1 := F32x4::load_unaligned(pa.add(usize(4))).mul(F32x4::load_unaligned(pb.add(usize(4))))
+        p1 := U8x16::from_v128(d1.add(F32x4::from_v128(U8x16::from_v128(d1.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+        d2 := F32x4::load_unaligned(pa.add(usize(8))).mul(F32x4::load_unaligned(pb.add(usize(8))))
+        p2 := U8x16::from_v128(d2.add(F32x4::from_v128(U8x16::from_v128(d2.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+        d3 := F32x4::load_unaligned(pa.add(usize(12))).mul(F32x4::load_unaligned(pb.add(usize(12))))
+        p3 := U8x16::from_v128(d3.add(F32x4::from_v128(U8x16::from_v128(d3.to_v128()).swizzle(zwxy_m).to_v128())).to_v128())
+
+        ev := F32x4::from_v128(
+            p0.swizzle(e0_m).to_v128().bit_or(p1.swizzle(e1_m).to_v128())
+                .bit_or(p2.swizzle(e2_m).to_v128().bit_or(p3.swizzle(e3_m).to_v128())),
+        )
+        od := F32x4::from_v128(
+            p0.swizzle(o0_m).to_v128().bit_or(p1.swizzle(o1_m).to_v128())
+                .bit_or(p2.swizzle(o2_m).to_v128().bit_or(p3.swizzle(o3_m).to_v128())),
+        )
+        d_raw := ev.add(od)
+        sb := d_raw.to_v128().bit_and(sgn_m)
+        d := d_raw.abs().min(one)
+        omd := one.sub(d).max(zv)
+        inv_sin := one.div(omd.mul(one.add(d)).sqrt())
+
+        d_sq := d.mul(d)
+        d_q4 := d_sq.mul(d_sq)
+        a01 := F32x4::splat(f32(1.570796314)).add(d.mul(F32x4::splat(f32(-0.214599890))))
+        a23 := F32x4::splat(f32(0.088999215)).add(d.mul(F32x4::splat(f32(-0.050312447))))
+        a45 := F32x4::splat(f32(0.031334391)).add(d.mul(F32x4::splat(f32(-0.017807233))))
+        a67 := F32x4::splat(f32(0.007244052)).add(d.mul(F32x4::splat(f32(-0.001441046))))
+        theta := omd.sqrt().mul(a01.add(d_sq.mul(a23)).add(d_q4.mul(a45.add(d_sq.mul(a67)))))
+
+        tv := F32x4::load_unaligned(pt)
+        x0 := one.sub(tv).mul(theta)
+        x02 := x0.mul(x0)
+        x04 := x02.mul(x02)
+        sp0 := sc0.add(x02.mul(sc1)).add(x04.mul(sc2.add(x02.mul(sc3)))).add(x04.mul(x04).mul(sc4))
+        s0_b := U8x16::from_v128(x0.mul(sp0).mul(inv_sin).to_v128())
+
+        x1 := tv.mul(theta)
+        x12 := x1.mul(x1)
+        x14 := x12.mul(x12)
+        sp1 := sc0.add(x12.mul(sc1)).add(x14.mul(sc2.add(x12.mul(sc3)))).add(x14.mul(x14).mul(sc4))
+        s1_b := U8x16::from_v128(x1.mul(sp1).mul(inv_sin).to_v128())
+
+        sb_b := U8x16::from_v128(sb)
+        F32x4::load_unaligned(pa).mul(F32x4::from_v128(s0_b.swizzle(sx_m).to_v128()))
+            .add(F32x4::from_v128(F32x4::load_unaligned(pb).to_v128().bit_xor(sb_b.swizzle(sx_m).to_v128())).mul(F32x4::from_v128(s1_b.swizzle(sx_m).to_v128())))
+            .store_unaligned(po)
+        F32x4::load_unaligned(pa.add(usize(4))).mul(F32x4::from_v128(s0_b.swizzle(sy_m).to_v128()))
+            .add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(4))).to_v128().bit_xor(sb_b.swizzle(sy_m).to_v128())).mul(F32x4::from_v128(s1_b.swizzle(sy_m).to_v128())))
+            .store_unaligned(po.add(usize(4)))
+        F32x4::load_unaligned(pa.add(usize(8))).mul(F32x4::from_v128(s0_b.swizzle(sz_m).to_v128()))
+            .add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(8))).to_v128().bit_xor(sb_b.swizzle(sz_m).to_v128())).mul(F32x4::from_v128(s1_b.swizzle(sz_m).to_v128())))
+            .store_unaligned(po.add(usize(8)))
+        F32x4::load_unaligned(pa.add(usize(12))).mul(F32x4::from_v128(s0_b.swizzle(sw_m).to_v128()))
+            .add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(12))).to_v128().bit_xor(sb_b.swizzle(sw_m).to_v128())).mul(F32x4::from_v128(s1_b.swizzle(sw_m).to_v128())))
+            .store_unaligned(po.add(usize(12)))
+
+        nm := U8x16::from_v128(thr_v.sub(d).to_v128()).movemask().bit_and(u32(0x8888))
+        if nm != u32(0) {
+            if nm.bit_and(u32(0x0008)) != u32(0) {
+                Quat { v: F32x4::load_unaligned(pa) }.nlerp(Quat { v: F32x4::load_unaligned(pb) }, pt.read()).v.store_unaligned(po)
+            }
+            if nm.bit_and(u32(0x0080)) != u32(0) {
+                Quat { v: F32x4::load_unaligned(pa.add(usize(4))) }.nlerp(Quat { v: F32x4::load_unaligned(pb.add(usize(4))) }, pt.add(usize(1)).read()).v.store_unaligned(po.add(usize(4)))
+            }
+            if nm.bit_and(u32(0x0800)) != u32(0) {
+                Quat { v: F32x4::load_unaligned(pa.add(usize(8))) }.nlerp(Quat { v: F32x4::load_unaligned(pb.add(usize(8))) }, pt.add(usize(2)).read()).v.store_unaligned(po.add(usize(8)))
+            }
+            if nm.bit_and(u32(0x8000)) != u32(0) {
+                Quat { v: F32x4::load_unaligned(pa.add(usize(12))) }.nlerp(Quat { v: F32x4::load_unaligned(pb.add(usize(12))) }, pt.add(usize(3)).read()).v.store_unaligned(po.add(usize(12)))
+            }
+        }
+
+        pa = pa.add(usize(16))
+        pb = pb.add(usize(16))
+        pt = pt.add(usize(4))
+        po = po.add(usize(16))
+        i = i + usize(4)
+    }
+
+    while i < count {
+        qa := Quat { v: F32x4::load_unaligned(pa) }
+        qb := Quat { v: F32x4::load_unaligned(pb) }
+        qa.slerp(qb, pt.read()).v.store_unaligned(po)
+        pa = pa.add(usize(4))
+        pb = pb.add(usize(4))
+        pt = pt.add(usize(1))
+        po = po.add(usize(4))
+        i = i + usize(1)
+    }
+}
+
+// Inline SIMD batch Quat -> Mat4 (4 str q, hoisted masks & constants, 0 bl, 0 spills).
+@thread_safe
+pub unsafe fn quat_to_mat4_batch(q: *const Quat, out: *mut Mat4, count: usize) {
+    one_v := F32x4::splat(f32(1.0))
+    c3_id := F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0))
+    yzxw_m := U8x16::from_bytes([
+        u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11),
+        u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15),
+        ])
+    zxyw_m := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(0), u8(1), u8(2), u8(3),
+        u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15),
+        ])
+    sw_m := U8x16::from_bytes([
+        u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+        u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+        ])
+    d0_m := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    p0_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    m2_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255)])
+    m0_m := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    d1_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    p1_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255)])
+    p2_m := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    m1_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    d2_m := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255)])
+    mut pq := q.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+
+    while i < count {
+        qv := F32x4::load_unaligned(pq)
+        q2 := qv.add(qv)
+        sq := qv.mul(q2)
+        sq_u := U8x16::from_v128(sq.to_v128())
+        diag := one_v.sub(
+            F32x4::from_v128(sq_u.swizzle(yzxw_m).to_v128()).add(F32x4::from_v128(sq_u.swizzle(zxyw_m).to_v128())),
+        )
+        cr := qv.mul(F32x4::from_v128(U8x16::from_v128(q2.to_v128()).swizzle(yzxw_m).to_v128()))
+        wc := F32x4::from_v128(U8x16::from_v128(qv.to_v128()).swizzle(sw_m).to_v128()).mul(q2)
+        wc_s := F32x4::from_v128(U8x16::from_v128(wc.to_v128()).swizzle(zxyw_m).to_v128())
+        bd := U8x16::from_v128(diag.to_v128())
+        bp := U8x16::from_v128(cr.add(wc_s).to_v128())
+        bm := U8x16::from_v128(cr.sub(wc_s).to_v128())
+
+        F32x4::from_v128(bd.swizzle(d0_m).to_v128().bit_or(bp.swizzle(p0_m).to_v128()).bit_or(bm.swizzle(m2_m).to_v128())).store_unaligned(po)
+        F32x4::from_v128(bm.swizzle(m0_m).to_v128().bit_or(bd.swizzle(d1_m).to_v128()).bit_or(bp.swizzle(p1_m).to_v128())).store_unaligned(po.add(usize(4)))
+        F32x4::from_v128(bp.swizzle(p2_m).to_v128().bit_or(bm.swizzle(m1_m).to_v128()).bit_or(bd.swizzle(d2_m).to_v128())).store_unaligned(po.add(usize(8)))
+        c3_id.store_unaligned(po.add(usize(12)))
+
+        pq = pq.add(usize(4))
+        po = po.add(usize(16))
+        i = i + usize(1)
+    }
+}

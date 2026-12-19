@@ -1,0 +1,583 @@
+// Vector AoS workloads (1..5) and SoA4 vector workloads.
+capability unsafe
+
+import linalg.vec.{Vec3, Vec4, vec3_dot_slice, vec3_cross_slice, vec3_normalize_slice, vec4_dot_slice, vec4_fma_slice}
+import linalg.soa.{Vec3x4, vec3x4_dot_batch, vec3x4_cross_batch, vec3x4_normalize_batch}
+import std.simd.F32x4
+import .common.{Rng, WARMUP_SAMPLES, TIMED_SAMPLES, calibrate_reps, emit_entry, now_ns, sink_f32}
+
+pub fn bench_vec3_dot_aos() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(1))
+    mut a: []Vec3 = []
+    mut b: []Vec3 = []
+    mut out: []f32 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        a.push(Vec3::new(v[0], v[1], v[2]))
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        b.push(Vec3::new(v[0], v[1], v[2]))
+        out.push(f32(0.0))
+        i = i + usize(1)
+    }
+    // Calibrate
+    vec3_dot_slice(&mut out, &a, &b)
+    sink_f32(out[0])
+    t0 := now_ns()
+    vec3_dot_slice(&mut out, &a, &b)
+    sink_f32(out[0])
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            vec3_dot_slice(&mut out, &a, &b)
+            sink_f32(out[r.bit_and(usize(65535))])
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            vec3_dot_slice(&mut out, &a, &b)
+            sink_f32(out[r.bit_and(usize(65535))])
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        d := f64(out[i])
+        cs = cs + d
+        ab = ab + d.abs()
+        i = i + usize(1)
+    }
+    emit_entry("vec3_dot_batch", n, reps, n * usize(28), &samples, cs, ab, false)
+}
+
+pub fn bench_vec3_cross_aos() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(2))
+    mut a: []Vec3 = []
+    mut b: []Vec3 = []
+    mut out: []Vec3 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        a.push(Vec3::new(v[0], v[1], v[2]))
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        b.push(Vec3::new(v[0], v[1], v[2]))
+        out.push(Vec3::zero())
+        i = i + usize(1)
+    }
+    vec3_cross_slice(&mut out, &a, &b)
+    sink_f32(out[0].x)
+    t0 := now_ns()
+    vec3_cross_slice(&mut out, &a, &b)
+    sink_f32(out[0].x)
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            vec3_cross_slice(&mut out, &a, &b)
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            vec3_cross_slice(&mut out, &a, &b)
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        x := f64(out[i].x)
+        y := f64(out[i].y)
+        z := f64(out[i].z)
+        cs = cs + x + y + z
+        ab = ab + x.abs() + y.abs() + z.abs()
+        i = i + usize(1)
+    }
+    emit_entry("vec3_cross_batch", n, reps, n * usize(36), &samples, cs, ab, false)
+}
+
+pub fn bench_vec3_normalize_aos() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(3))
+    mut a: []Vec3 = []
+    mut out: []Vec3 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec3_nonzero(f32(-10.0), f32(10.0))
+        a.push(Vec3::new(v[0], v[1], v[2]))
+        out.push(Vec3::zero())
+        i = i + usize(1)
+    }
+    vec3_normalize_slice(&mut out, &a)
+    sink_f32(out[0].x)
+    t0 := now_ns()
+    vec3_normalize_slice(&mut out, &a)
+    sink_f32(out[0].x)
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            vec3_normalize_slice(&mut out, &a)
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            vec3_normalize_slice(&mut out, &a)
+            sink_f32(out[r.bit_and(usize(65535))].x)
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        x := f64(out[i].x)
+        y := f64(out[i].y)
+        z := f64(out[i].z)
+        cs = cs + x + y + z
+        ab = ab + x.abs() + y.abs() + z.abs()
+        i = i + usize(1)
+    }
+    emit_entry("vec3_normalize_batch", n, reps, n * usize(24), &samples, cs, ab, false)
+}
+
+pub fn bench_vec4_dot_aos() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(4))
+    mut a: []Vec4 = []
+    mut b: []Vec4 = []
+    mut out: []f32 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec4(f32(-10.0), f32(10.0))
+        a.push(Vec4::new(v[0], v[1], v[2], v[3]))
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < n {
+        v := rng.vec4(f32(-10.0), f32(10.0))
+        b.push(Vec4::new(v[0], v[1], v[2], v[3]))
+        out.push(f32(0.0))
+        i = i + usize(1)
+    }
+    vec4_dot_slice(&mut out, &a, &b)
+    sink_f32(out[0])
+    t0 := now_ns()
+    vec4_dot_slice(&mut out, &a, &b)
+    sink_f32(out[0])
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            vec4_dot_slice(&mut out, &a, &b)
+            sink_f32(out[r.bit_and(usize(65535))])
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            vec4_dot_slice(&mut out, &a, &b)
+            sink_f32(out[r.bit_and(usize(65535))])
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        d := f64(out[i])
+        cs = cs + d
+        ab = ab + d.abs()
+        i = i + usize(1)
+    }
+    emit_entry("vec4_dot_batch", n, reps, n * usize(36), &samples, cs, ab, false)
+}
+
+pub fn bench_vec4_fma_aos() {
+    n := usize(65536)
+    mut rng := Rng::new(u32(5))
+    mut a: []Vec4 = []
+    mut b: []Vec4 = []
+    mut c: []Vec4 = []
+    mut out: []Vec4 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec4(f32(-10.0), f32(10.0))
+        a.push(Vec4::new(v[0], v[1], v[2], v[3]))
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < n {
+        v := rng.vec4(f32(-10.0), f32(10.0))
+        b.push(Vec4::new(v[0], v[1], v[2], v[3]))
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < n {
+        v := rng.vec4(f32(-10.0), f32(10.0))
+        c.push(Vec4::new(v[0], v[1], v[2], v[3]))
+        out.push(Vec4::zero())
+        i = i + usize(1)
+    }
+    vec4_fma_slice(&mut out, &a, &b, &c)
+    sink_f32(out[0].x())
+    t0 := now_ns()
+    vec4_fma_slice(&mut out, &a, &b, &c)
+    sink_f32(out[0].x())
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            vec4_fma_slice(&mut out, &a, &b, &c)
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            vec4_fma_slice(&mut out, &a, &b, &c)
+            sink_f32(out[r.bit_and(usize(65535))].x())
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < n {
+        x := f64(out[i].x())
+        y := f64(out[i].y())
+        z := f64(out[i].z())
+        ww := f64(out[i].w())
+        cs = cs + x + y + z + ww
+        ab = ab + x.abs() + y.abs() + z.abs() + ww.abs()
+        i = i + usize(1)
+    }
+    emit_entry("vec4_fma_batch", n, reps, n * usize(64), &samples, cs, ab, false)
+}
+
+// ---- SoA4 vector workloads (separate results_dunder_soa.json) ----
+
+pub fn bench_vec3_dot_soa() {
+    n := usize(65536)
+    c4 := n / usize(4)
+    mut rng := Rng::new(u32(1))
+    mut ax: []f32 = []
+    mut ay: []f32 = []
+    mut az: []f32 = []
+    mut bx: []f32 = []
+    mut by: []f32 = []
+    mut bz: []f32 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        ax.push(v[0]); ay.push(v[1]); az.push(v[2])
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        bx.push(v[0]); by.push(v[1]); bz.push(v[2])
+        i = i + usize(1)
+    }
+    mut a: []Vec3x4 = []
+    mut b: []Vec3x4 = []
+    mut out: []F32x4 = []
+    i = usize(0)
+    while i < c4 {
+        k := i * usize(4)
+        a.push(Vec3x4::new(
+            F32x4::new(ax[k], ax[k + usize(1)], ax[k + usize(2)], ax[k + usize(3)]),
+            F32x4::new(ay[k], ay[k + usize(1)], ay[k + usize(2)], ay[k + usize(3)]),
+            F32x4::new(az[k], az[k + usize(1)], az[k + usize(2)], az[k + usize(3)]),
+        ))
+        b.push(Vec3x4::new(
+            F32x4::new(bx[k], bx[k + usize(1)], bx[k + usize(2)], bx[k + usize(3)]),
+            F32x4::new(by[k], by[k + usize(1)], by[k + usize(2)], by[k + usize(3)]),
+            F32x4::new(bz[k], bz[k + usize(1)], bz[k + usize(2)], bz[k + usize(3)]),
+        ))
+        out.push(F32x4::zero())
+        i = i + usize(1)
+    }
+    unsafe { vec3x4_dot_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+    sink_f32(out[0].get(usize(0)))
+    t0 := now_ns()
+    unsafe { vec3x4_dot_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+    sink_f32(out[0].get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { vec3x4_dot_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { vec3x4_dot_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].get(usize(0)))
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < c4 {
+        v := out[i]
+        mut lane := usize(0)
+        while lane < usize(4) {
+            d := f64(v.get(lane))
+            cs = cs + d
+            ab = ab + d.abs()
+            lane = lane + usize(1)
+        }
+        i = i + usize(1)
+    }
+    emit_entry("vec3_dot_batch", n, reps, n * usize(28), &samples, cs, ab, false)
+}
+
+pub fn bench_vec3_cross_soa() {
+    n := usize(65536)
+    c4 := n / usize(4)
+    mut rng := Rng::new(u32(2))
+    mut ax: []f32 = []
+    mut ay: []f32 = []
+    mut az: []f32 = []
+    mut bx: []f32 = []
+    mut by: []f32 = []
+    mut bz: []f32 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        ax.push(v[0]); ay.push(v[1]); az.push(v[2])
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < n {
+        v := rng.vec3(f32(-10.0), f32(10.0))
+        bx.push(v[0]); by.push(v[1]); bz.push(v[2])
+        i = i + usize(1)
+    }
+    mut a: []Vec3x4 = []
+    mut b: []Vec3x4 = []
+    mut out: []Vec3x4 = []
+    i = usize(0)
+    while i < c4 {
+        k := i * usize(4)
+        a.push(Vec3x4::new(
+            F32x4::new(ax[k], ax[k + usize(1)], ax[k + usize(2)], ax[k + usize(3)]),
+            F32x4::new(ay[k], ay[k + usize(1)], ay[k + usize(2)], ay[k + usize(3)]),
+            F32x4::new(az[k], az[k + usize(1)], az[k + usize(2)], az[k + usize(3)]),
+        ))
+        b.push(Vec3x4::new(
+            F32x4::new(bx[k], bx[k + usize(1)], bx[k + usize(2)], bx[k + usize(3)]),
+            F32x4::new(by[k], by[k + usize(1)], by[k + usize(2)], by[k + usize(3)]),
+            F32x4::new(bz[k], bz[k + usize(1)], bz[k + usize(2)], bz[k + usize(3)]),
+        ))
+        out.push(Vec3x4::zero())
+        i = i + usize(1)
+    }
+    unsafe { vec3x4_cross_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    t0 := now_ns()
+    unsafe { vec3x4_cross_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { vec3x4_cross_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { vec3x4_cross_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < c4 {
+        v := out[i]
+        mut lane := usize(0)
+        while lane < usize(4) {
+            x := f64(v.x.get(lane))
+            y := f64(v.y.get(lane))
+            z := f64(v.z.get(lane))
+            cs = cs + x + y + z
+            ab = ab + x.abs() + y.abs() + z.abs()
+            lane = lane + usize(1)
+        }
+        i = i + usize(1)
+    }
+    emit_entry("vec3_cross_batch", n, reps, n * usize(36), &samples, cs, ab, false)
+}
+
+pub fn bench_vec3_normalize_soa() {
+    n := usize(65536)
+    c4 := n / usize(4)
+    mut rng := Rng::new(u32(3))
+    mut ax: []f32 = []
+    mut ay: []f32 = []
+    mut az: []f32 = []
+    mut i := usize(0)
+    while i < n {
+        v := rng.vec3_nonzero(f32(-10.0), f32(10.0))
+        ax.push(v[0]); ay.push(v[1]); az.push(v[2])
+        i = i + usize(1)
+    }
+    mut a: []Vec3x4 = []
+    mut out: []Vec3x4 = []
+    i = usize(0)
+    while i < c4 {
+        k := i * usize(4)
+        a.push(Vec3x4::new(
+            F32x4::new(ax[k], ax[k + usize(1)], ax[k + usize(2)], ax[k + usize(3)]),
+            F32x4::new(ay[k], ay[k + usize(1)], ay[k + usize(2)], ay[k + usize(3)]),
+            F32x4::new(az[k], az[k + usize(1)], az[k + usize(2)], az[k + usize(3)]),
+        ))
+        out.push(Vec3x4::zero())
+        i = i + usize(1)
+    }
+    unsafe { vec3x4_normalize_batch(out.as_mut_ptr(), a.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    t0 := now_ns()
+    unsafe { vec3x4_normalize_batch(out.as_mut_ptr(), a.as_ptr(), c4) }
+    sink_f32(out[0].x.get(usize(0)))
+    reps := calibrate_reps(now_ns() - t0)
+
+    mut w := usize(0)
+    while w < WARMUP_SAMPLES {
+        mut r := usize(0)
+        while r < reps {
+            unsafe { vec3x4_normalize_batch(out.as_mut_ptr(), a.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        w = w + usize(1)
+    }
+    mut samples: [f64; 15] = [0.0; 15]
+    mut s := usize(0)
+    while s < TIMED_SAMPLES {
+        st := now_ns()
+        mut r := usize(0)
+        while r < reps {
+            unsafe { vec3x4_normalize_batch(out.as_mut_ptr(), a.as_ptr(), c4) }
+            sink_f32(out[r.bit_and(usize(16383))].x.get(usize(0)))
+            r = r + usize(1)
+        }
+        el := now_ns() - st
+        samples[s] = f64(el) / (f64(reps) * f64(n))
+        s = s + usize(1)
+    }
+    mut cs := 0.0
+    mut ab := 0.0
+    i = usize(0)
+    while i < c4 {
+        v := out[i]
+        mut lane := usize(0)
+        while lane < usize(4) {
+            x := f64(v.x.get(lane))
+            y := f64(v.y.get(lane))
+            z := f64(v.z.get(lane))
+            cs = cs + x + y + z
+            ab = ab + x.abs() + y.abs() + z.abs()
+            lane = lane + usize(1)
+        }
+        i = i + usize(1)
+    }
+    emit_entry("vec3_normalize_batch", n, reps, n * usize(24), &samples, cs, ab, false)
+}

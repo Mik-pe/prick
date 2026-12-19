@@ -1,0 +1,1340 @@
+// Core AoS vector types (Vec2, Vec3, Vec3A, Vec4) and high-ILP AoS batch kernels.
+capability unsafe
+
+import std.simd.{ F32x4, U8x16, V128 }
+import .internal.{
+    f32x4_cross,
+    f32x4_dot3,
+    f32x4_dot4,
+    rsqrt_exact,
+    rsqrt_nr1,
+    zero_w,
+}
+
+// ---- Vec2 (8B packed) ----
+
+@repr(C)
+pub struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+impl Vec2 {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: f32, y: f32) -> Self { Self { x: x, y: y } }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self { Self { x: f32(0.0), y: f32(0.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn one() -> Self { Self { x: f32(1.0), y: f32(1.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn splat(v: f32) -> Self { Self { x: v, y: v } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_x() -> Self { Self { x: f32(1.0), y: f32(0.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_y() -> Self { Self { x: f32(0.0), y: f32(1.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_array(a: [f32; 2]) -> Self { Self { x: a[0], y: a[1] } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_array(&self) -> [f32; 2] { [self.x, self.y] }
+
+    @inline(always)
+    @thread_safe
+    pub fn add(&self, other: Self) -> Self { Self { x: self.x + other.x, y: self.y + other.y } }
+
+    @inline(always)
+    @thread_safe
+    pub fn sub(&self, other: Self) -> Self { Self { x: self.x - other.x, y: self.y - other.y } }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, other: Self) -> Self { Self { x: self.x * other.x, y: self.y * other.y } }
+
+    @inline(always)
+    @thread_safe
+    pub fn div(&self, other: Self) -> Self { Self { x: self.x / other.x, y: self.y / other.y } }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul_add(&self, b: Self, c: Self) -> Self {
+        Self { x: self.x.mul_add(b.x, c.x), y: self.y.mul_add(b.y, c.y) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn scale(&self, s: f32) -> Self { Self { x: self.x * s, y: self.y * s } }
+
+    @inline(always)
+    @thread_safe
+    pub fn neg(&self) -> Self { Self { x: -self.x, y: -self.y } }
+
+    @inline(always)
+    @thread_safe
+    pub fn abs(&self) -> Self { Self { x: self.x.abs(), y: self.y.abs() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn min(&self, other: Self) -> Self {
+        Self { x: self.x.min(other.x), y: self.y.min(other.y) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn max(&self, other: Self) -> Self {
+        Self { x: self.x.max(other.x), y: self.y.max(other.y) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn clamp(&self, lo: Self, hi: Self) -> Self {
+        Self { x: self.x.clamp(lo.x, hi.x), y: self.y.clamp(lo.y, hi.y) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> f32 {
+        self.x.mul_add(other.x, self.y * other.y)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn perp(&self) -> Self { Self { x: -self.y, y: self.x } }
+
+    @inline(always)
+    @thread_safe
+    pub fn perp_dot(&self, other: Self) -> f32 {
+        self.x.mul_add(other.y, -(self.y * other.x))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> f32 { self.x.mul_add(self.x, self.y * self.y) }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> f32 { self.length_sq().sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance_sq(&self, other: Self) -> f32 {
+        dx := self.x - other.x
+        dy := self.y - other.y
+        dx.mul_add(dx, dy * dy)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance(&self, other: Self) -> f32 { self.distance_sq(other).sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        inv := rsqrt_exact(self.length_sq())
+        Self { x: self.x * inv, y: self.y * inv }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_zero(&self) -> Self {
+        lsq := self.length_sq()
+        if lsq > f32(0.0) {
+            inv := rsqrt_exact(lsq)
+            return Self { x: self.x * inv, y: self.y * inv }
+        }
+        Self::zero()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn lerp(&self, other: Self, t: f32) -> Self {
+        Self {
+            x: t.mul_add(other.x - self.x, self.x),
+            y: t.mul_add(other.y - self.y, self.y),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn reflect(&self, normal: Self) -> Self {
+        d2 := f32(2.0) * self.dot(normal)
+        Self { x: self.x - d2 * normal.x, y: self.y - d2 * normal.y }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn project(&self, onto: Self) -> Self {
+        denom := onto.length_sq()
+        if denom > f32(0.0) {
+            s := self.dot(onto) / denom
+            return Self { x: onto.x * s, y: onto.y * s }
+        }
+        Self::zero()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn approx_eq(&self, other: Self, eps: f32) -> bool {
+        (self.x - other.x).abs() <= eps && (self.y - other.y).abs() <= eps
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn extend(&self, z: f32) -> Vec3 { Vec3 { x: self.x, y: self.y, z: z } }
+}
+
+// ---- Vec3 (12B packed, drop-in wire/vertex layout) ----
+
+@repr(C)
+pub struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl Vec3 {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: f32, y: f32, z: f32) -> Self { Self { x: x, y: y, z: z } }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self { Self { x: f32(0.0), y: f32(0.0), z: f32(0.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn one() -> Self { Self { x: f32(1.0), y: f32(1.0), z: f32(1.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn splat(v: f32) -> Self { Self { x: v, y: v, z: v } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_x() -> Self { Self { x: f32(1.0), y: f32(0.0), z: f32(0.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_y() -> Self { Self { x: f32(0.0), y: f32(1.0), z: f32(0.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_z() -> Self { Self { x: f32(0.0), y: f32(0.0), z: f32(1.0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_array(a: [f32; 3]) -> Self { Self { x: a[0], y: a[1], z: a[2] } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_array(&self) -> [f32; 3] { [self.x, self.y, self.z] }
+
+    @inline(always)
+    @thread_safe
+    pub fn add(&self, other: Self) -> Self {
+        Self { x: self.x + other.x, y: self.y + other.y, z: self.z + other.z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn sub(&self, other: Self) -> Self {
+        Self { x: self.x - other.x, y: self.y - other.y, z: self.z - other.z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, other: Self) -> Self {
+        Self { x: self.x * other.x, y: self.y * other.y, z: self.z * other.z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn div(&self, other: Self) -> Self {
+        Self { x: self.x / other.x, y: self.y / other.y, z: self.z / other.z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul_add(&self, b: Self, c: Self) -> Self {
+        Self {
+            x: self.x.mul_add(b.x, c.x),
+            y: self.y.mul_add(b.y, c.y),
+            z: self.z.mul_add(b.z, c.z),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn scale(&self, s: f32) -> Self {
+        Self { x: self.x * s, y: self.y * s, z: self.z * s }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn neg(&self) -> Self { Self { x: -self.x, y: -self.y, z: -self.z } }
+
+    @inline(always)
+    @thread_safe
+    pub fn abs(&self) -> Self { Self { x: self.x.abs(), y: self.y.abs(), z: self.z.abs() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn min(&self, other: Self) -> Self {
+        Self { x: self.x.min(other.x), y: self.y.min(other.y), z: self.z.min(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn max(&self, other: Self) -> Self {
+        Self { x: self.x.max(other.x), y: self.y.max(other.y), z: self.z.max(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn clamp(&self, lo: Self, hi: Self) -> Self {
+        Self {
+            x: self.x.clamp(lo.x, hi.x),
+            y: self.y.clamp(lo.y, hi.y),
+            z: self.z.clamp(lo.z, hi.z),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> f32 {
+        self.z.mul_add(other.z, self.y.mul_add(other.y, self.x * other.x))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn cross(&self, other: Self) -> Self {
+        ax := self.x
+        ay := self.y
+        az := self.z
+        bx := other.x
+        by := other.y
+        bz := other.z
+        Self {
+            x: ay.mul_add(bz, -(az * by)),
+            y: az.mul_add(bx, -(ax * bz)),
+            z: ax.mul_add(by, -(ay * bx)),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> f32 {
+        x := self.x
+        y := self.y
+        z := self.z
+        z.mul_add(z, y.mul_add(y, x * x))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> f32 { self.length_sq().sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance_sq(&self, other: Self) -> f32 {
+        dx := self.x - other.x
+        dy := self.y - other.y
+        dz := self.z - other.z
+        dz.mul_add(dz, dy.mul_add(dy, dx * dx))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance(&self, other: Self) -> f32 { self.distance_sq(other).sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        inv := rsqrt_exact(self.length_sq())
+        Self { x: self.x * inv, y: self.y * inv, z: self.z * inv }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_zero(&self) -> Self {
+        lsq := self.length_sq()
+        if lsq > f32(0.0) {
+            inv := rsqrt_exact(lsq)
+            return Self { x: self.x * inv, y: self.y * inv, z: self.z * inv }
+        }
+        Self::zero()
+    }
+
+    // Opt-in approximate normalize (1 NR step from Lomont seed; ~1.75e-3 max relative error).
+    @inline(always)
+    @thread_safe
+    pub fn normalize_fast(&self) -> Self {
+        inv := rsqrt_nr1(self.length_sq())
+        Self { x: self.x * inv, y: self.y * inv, z: self.z * inv }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn lerp(&self, other: Self, t: f32) -> Self {
+        Self {
+            x: t.mul_add(other.x - self.x, self.x),
+            y: t.mul_add(other.y - self.y, self.y),
+            z: t.mul_add(other.z - self.z, self.z),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn reflect(&self, normal: Self) -> Self {
+        d2 := f32(2.0) * self.dot(normal)
+        Self {
+            x: self.x - d2 * normal.x,
+            y: self.y - d2 * normal.y,
+            z: self.z - d2 * normal.z,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn project(&self, onto: Self) -> Self {
+        denom := onto.length_sq()
+        if denom > f32(0.0) {
+            s := self.dot(onto) / denom
+            return Self { x: onto.x * s, y: onto.y * s, z: onto.z * s }
+        }
+        Self::zero()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn approx_eq(&self, other: Self, eps: f32) -> bool {
+        (self.x - other.x).abs() <= eps &&
+            (self.y - other.y).abs() <= eps &&
+            (self.z - other.z).abs() <= eps
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_vec3a(&self) -> Vec3A {
+        Vec3A { v: F32x4::new(self.x, self.y, self.z, f32(0.0)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn extend(&self, w: f32) -> Vec4 {
+        Vec4 { v: F32x4::new(self.x, self.y, self.z, w) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn truncate(&self) -> Vec2 { Vec2 { x: self.x, y: self.y } }
+}
+
+// ---- Vec3A (16B SIMD-aligned working vector) ----
+
+@repr(C, align(16))
+pub struct Vec3A {
+    v: F32x4,
+}
+
+impl Vec3A {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { v: F32x4::new(x, y, z, f32(0.0)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_f32x4(v: F32x4) -> Self { Self { v: v } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_f32x4(&self) -> F32x4 { self.v }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_vec3(v: Vec3) -> Self {
+        Self { v: F32x4::new(v.x, v.y, v.z, f32(0.0)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self { Self { v: F32x4::zero() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn one() -> Self { Self { v: F32x4::new(f32(1.0), f32(1.0), f32(1.0), f32(0.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn splat(s: f32) -> Self { Self { v: F32x4::splat(s) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_x() -> Self { Self { v: F32x4::new(f32(1.0), f32(0.0), f32(0.0), f32(0.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_y() -> Self { Self { v: F32x4::new(f32(0.0), f32(1.0), f32(0.0), f32(0.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_z() -> Self { Self { v: F32x4::new(f32(0.0), f32(0.0), f32(1.0), f32(0.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn x(&self) -> f32 { self.v.get(usize(0)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn y(&self) -> f32 { self.v.get(usize(1)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn z(&self) -> f32 { self.v.get(usize(2)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn add(&self, other: Self) -> Self { Self { v: self.v.add(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn sub(&self, other: Self) -> Self { Self { v: self.v.sub(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, other: Self) -> Self { Self { v: self.v.mul(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn div(&self, other: Self) -> Self { Self { v: self.v.div(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul_add(&self, b: Self, c: Self) -> Self { Self { v: self.v.mul_add(b.v, c.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn scale(&self, s: f32) -> Self { Self { v: self.v.mul(F32x4::splat(s)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn neg(&self) -> Self { Self { v: self.v.neg() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn abs(&self) -> Self { Self { v: self.v.abs() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn min(&self, other: Self) -> Self { Self { v: self.v.min(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn max(&self, other: Self) -> Self { Self { v: self.v.max(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn clamp(&self, lo: Self, hi: Self) -> Self { Self { v: self.v.max(lo.v).min(hi.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> f32 { f32x4_dot3(self.v, other.v) }
+
+    @inline(always)
+    @thread_safe
+    pub fn cross(&self, other: Self) -> Self { Self { v: zero_w(f32x4_cross(self.v, other.v)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> f32 { f32x4_dot3(self.v, self.v) }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> f32 { self.length_sq().sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance_sq(&self, other: Self) -> f32 {
+        d := self.v.sub(other.v)
+        f32x4_dot3(d, d)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance(&self, other: Self) -> f32 { self.distance_sq(other).sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        inv := rsqrt_exact(self.length_sq())
+        Self { v: zero_w(self.v.mul(F32x4::splat(inv))) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_zero(&self) -> Self {
+        lsq := self.length_sq()
+        if lsq > f32(0.0) {
+            inv := rsqrt_exact(lsq)
+            return Self { v: zero_w(self.v.mul(F32x4::splat(inv))) }
+        }
+        Self::zero()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_fast(&self) -> Self {
+        inv := rsqrt_nr1(self.length_sq())
+        Self { v: zero_w(self.v.mul(F32x4::splat(inv))) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn lerp(&self, other: Self, t: f32) -> Self {
+        tv := F32x4::splat(t)
+        Self { v: tv.mul_add(other.v.sub(self.v), self.v) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn reflect(&self, normal: Self) -> Self {
+        d2 := F32x4::splat(f32(2.0) * self.dot(normal))
+        Self { v: self.v.sub(d2.mul(normal.v)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn project(&self, onto: Self) -> Self {
+        denom := onto.length_sq()
+        if denom > f32(0.0) {
+            s := F32x4::splat(self.dot(onto) / denom)
+            return Self { v: onto.v.mul(s) }
+        }
+        Self::zero()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn approx_eq(&self, other: Self, eps: f32) -> bool {
+        d := self.v.sub(other.v).abs()
+        d.get(usize(0)) <= eps && d.get(usize(1)) <= eps && d.get(usize(2)) <= eps
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_vec3(&self) -> Vec3 {
+        Vec3 { x: self.v.get(usize(0)), y: self.v.get(usize(1)), z: self.v.get(usize(2)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn extend(&self, w: f32) -> Vec4 {
+        Vec4 { v: F32x4::new(self.v.get(usize(0)), self.v.get(usize(1)), self.v.get(usize(2)), w) }
+    }
+}
+
+// ---- Vec4 (16B SIMD vector) ----
+
+@repr(C, align(16))
+pub struct Vec4 {
+    v: F32x4,
+}
+
+impl Vec4 {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: f32, y: f32, z: f32, w: f32) -> Self { Self { v: F32x4::new(x, y, z, w) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_f32x4(v: F32x4) -> Self { Self { v: v } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_f32x4(&self) -> F32x4 { self.v }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self { Self { v: F32x4::zero() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn one() -> Self { Self { v: F32x4::splat(f32(1.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn splat(s: f32) -> Self { Self { v: F32x4::splat(s) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_x() -> Self { Self { v: F32x4::new(f32(1.0), f32(0.0), f32(0.0), f32(0.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_y() -> Self { Self { v: F32x4::new(f32(0.0), f32(1.0), f32(0.0), f32(0.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_z() -> Self { Self { v: F32x4::new(f32(0.0), f32(0.0), f32(1.0), f32(0.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn unit_w() -> Self { Self { v: F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(1.0)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_array(a: [f32; 4]) -> Self { Self { v: F32x4::new(a[0], a[1], a[2], a[3]) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_array(&self) -> [f32; 4] {
+        [self.v.get(usize(0)), self.v.get(usize(1)), self.v.get(usize(2)), self.v.get(usize(3))]
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn x(&self) -> f32 { self.v.get(usize(0)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn y(&self) -> f32 { self.v.get(usize(1)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn z(&self) -> f32 { self.v.get(usize(2)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn w(&self) -> f32 { self.v.get(usize(3)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn add(&self, other: Self) -> Self { Self { v: self.v.add(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn sub(&self, other: Self) -> Self { Self { v: self.v.sub(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, other: Self) -> Self { Self { v: self.v.mul(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn div(&self, other: Self) -> Self { Self { v: self.v.div(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul_add(&self, b: Self, c: Self) -> Self { Self { v: self.v.mul_add(b.v, c.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn scale(&self, s: f32) -> Self { Self { v: self.v.mul(F32x4::splat(s)) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn neg(&self) -> Self { Self { v: self.v.neg() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn abs(&self) -> Self { Self { v: self.v.abs() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn min(&self, other: Self) -> Self { Self { v: self.v.min(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn max(&self, other: Self) -> Self { Self { v: self.v.max(other.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn clamp(&self, lo: Self, hi: Self) -> Self { Self { v: self.v.max(lo.v).min(hi.v) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> f32 { f32x4_dot4(self.v, other.v) }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot3(&self, other: Self) -> f32 { f32x4_dot3(self.v, other.v) }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> f32 { f32x4_dot4(self.v, self.v) }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> f32 { self.length_sq().sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance_sq(&self, other: Self) -> f32 {
+        d := self.v.sub(other.v)
+        f32x4_dot4(d, d)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance(&self, other: Self) -> f32 { self.distance_sq(other).sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        inv := rsqrt_exact(self.length_sq())
+        Self { v: self.v.mul(F32x4::splat(inv)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_zero(&self) -> Self {
+        lsq := self.length_sq()
+        if lsq > f32(0.0) {
+            inv := rsqrt_exact(lsq)
+            return Self { v: self.v.mul(F32x4::splat(inv)) }
+        }
+        Self::zero()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_fast(&self) -> Self {
+        inv := rsqrt_nr1(self.length_sq())
+        Self { v: self.v.mul(F32x4::splat(inv)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn lerp(&self, other: Self, t: f32) -> Self {
+        tv := F32x4::splat(t)
+        Self { v: tv.mul_add(other.v.sub(self.v), self.v) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn reflect(&self, normal: Self) -> Self {
+        d2 := F32x4::splat(f32(2.0) * self.dot(normal))
+        Self { v: self.v.sub(d2.mul(normal.v)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn project(&self, onto: Self) -> Self {
+        denom := onto.length_sq()
+        if denom > f32(0.0) {
+            s := F32x4::splat(self.dot(onto) / denom)
+            return Self { v: onto.v.mul(s) }
+        }
+        Self::zero()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn approx_eq(&self, other: Self, eps: f32) -> bool {
+        d := self.v.sub(other.v).abs()
+        d.get(usize(0)) <= eps && d.get(usize(1)) <= eps &&
+            d.get(usize(2)) <= eps && d.get(usize(3)) <= eps
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn truncate(&self) -> Vec3 {
+        Vec3 { x: self.v.get(usize(0)), y: self.v.get(usize(1)), z: self.v.get(usize(2)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn truncate_a(&self) -> Vec3A {
+        Vec3A { v: zero_w(self.v) }
+    }
+}
+
+// ---- Convenience constructors ----
+
+@inline(always)
+@thread_safe
+pub fn vec2(x: f32, y: f32) -> Vec2 { Vec2 { x: x, y: y } }
+
+@inline(always)
+@thread_safe
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+@inline(always)
+@thread_safe
+pub fn vec3a(x: f32, y: f32, z: f32) -> Vec3A { Vec3A::new(x, y, z) }
+
+@inline(always)
+@thread_safe
+pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4 { Vec4::new(x, y, z, w) }
+
+// ---- High-ILP AoS batch kernels (4-wide register-blocked, incremental pointers) ----
+
+@thread_safe
+pub unsafe fn vec3_dot_batch(out: *mut f32, a: *const Vec3, b: *const Vec3, n: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out
+    mx0 := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mx1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255)])
+    mx2 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7)])
+    my0 := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    my1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255)])
+    my2 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11)])
+    mz0 := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mz1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mz2 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15)])
+    main_n := n.wrapping_sub(n % usize(4))
+    mut i := usize(0)
+    // Multiply-first cuts tbl.16b count in half vs deinterleaving a and b separately.
+    while i < main_n {
+        p0 := U8x16::from_v128(F32x4::load_unaligned(pa).mul(F32x4::load_unaligned(pb)).to_v128())
+        p1 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(4))).mul(F32x4::load_unaligned(pb.add(usize(4)))).to_v128())
+        p2 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(8))).mul(F32x4::load_unaligned(pb.add(usize(8)))).to_v128())
+        tx := F32x4::from_v128(p0.swizzle(mx0).to_v128().bit_or(p1.swizzle(mx1).to_v128()).bit_or(p2.swizzle(mx2).to_v128()))
+        ty := F32x4::from_v128(p0.swizzle(my0).to_v128().bit_or(p1.swizzle(my1).to_v128()).bit_or(p2.swizzle(my2).to_v128()))
+        tz := F32x4::from_v128(p0.swizzle(mz0).to_v128().bit_or(p1.swizzle(mz1).to_v128()).bit_or(p2.swizzle(mz2).to_v128()))
+        tx.add(ty).add(tz).store_unaligned(po)
+        pa = pa.add(usize(12))
+        pb = pb.add(usize(12))
+        po = po.add(usize(4))
+        i = i.wrapping_add(usize(4))
+    }
+    while i < n {
+        po.write(pa.read() * pb.read() + pa.add(usize(1)).read() * pb.add(usize(1)).read() + pa.add(usize(2)).read() * pb.add(usize(2)).read())
+        pa = pa.add(usize(3))
+        pb = pb.add(usize(3))
+        po = po.add(usize(1))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec3_cross_batch(out: *mut Vec3, a: *const Vec3, b: *const Vec3, n: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    main_n := n.wrapping_sub(n % usize(4))
+    mut i := usize(0)
+    // 4x unrolled scalar without mul_add (avoids Dunder scalar fmadd s16 bounce and fneg).
+    while i < main_n {
+        ax0 := pa.read()
+        ay0 := pa.add(usize(1)).read()
+        az0 := pa.add(usize(2)).read()
+        bx0 := pb.read()
+        by0 := pb.add(usize(1)).read()
+        bz0 := pb.add(usize(2)).read()
+        po.write(ay0 * bz0 - az0 * by0)
+        po.add(usize(1)).write(az0 * bx0 - ax0 * bz0)
+        po.add(usize(2)).write(ax0 * by0 - ay0 * bx0)
+
+        ax1 := pa.add(usize(3)).read()
+        ay1 := pa.add(usize(4)).read()
+        az1 := pa.add(usize(5)).read()
+        bx1 := pb.add(usize(3)).read()
+        by1 := pb.add(usize(4)).read()
+        bz1 := pb.add(usize(5)).read()
+        po.add(usize(3)).write(ay1 * bz1 - az1 * by1)
+        po.add(usize(4)).write(az1 * bx1 - ax1 * bz1)
+        po.add(usize(5)).write(ax1 * by1 - ay1 * bx1)
+
+        ax2 := pa.add(usize(6)).read()
+        ay2 := pa.add(usize(7)).read()
+        az2 := pa.add(usize(8)).read()
+        bx2 := pb.add(usize(6)).read()
+        by2 := pb.add(usize(7)).read()
+        bz2 := pb.add(usize(8)).read()
+        po.add(usize(6)).write(ay2 * bz2 - az2 * by2)
+        po.add(usize(7)).write(az2 * bx2 - ax2 * bz2)
+        po.add(usize(8)).write(ax2 * by2 - ay2 * bx2)
+
+        ax3 := pa.add(usize(9)).read()
+        ay3 := pa.add(usize(10)).read()
+        az3 := pa.add(usize(11)).read()
+        bx3 := pb.add(usize(9)).read()
+        by3 := pb.add(usize(10)).read()
+        bz3 := pb.add(usize(11)).read()
+        po.add(usize(9)).write(ay3 * bz3 - az3 * by3)
+        po.add(usize(10)).write(az3 * bx3 - ax3 * bz3)
+        po.add(usize(11)).write(ax3 * by3 - ay3 * bx3)
+
+        pa = pa.add(usize(12))
+        pb = pb.add(usize(12))
+        po = po.add(usize(12))
+        i = i.wrapping_add(usize(4))
+    }
+    while i < n {
+        ax := pa.read()
+        ay := pa.add(usize(1)).read()
+        az := pa.add(usize(2)).read()
+        bx := pb.read()
+        by := pb.add(usize(1)).read()
+        bz := pb.add(usize(2)).read()
+        po.write(ay * bz - az * by)
+        po.add(usize(1)).write(az * bx - ax * bz)
+        po.add(usize(2)).write(ax * by - ay * bx)
+        pa = pa.add(usize(3))
+        pb = pb.add(usize(3))
+        po = po.add(usize(3))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec3_normalize_batch(out: *mut Vec3, a: *const Vec3, n: usize) {
+    mut pa := a.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    zero := F32x4::zero()
+    one := F32x4::splat(f32(1.0))
+    mx0 := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mx1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255)])
+    mx2 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7)])
+    my0 := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    my1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255)])
+    my2 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11)])
+    mz0 := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mz1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mz2 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15)])
+    main_n := n.wrapping_sub(n % usize(4))
+    mut i := usize(0)
+    // Square-first + broadcast inv into k0/k1/k2 eliminates all interleave shuffles (12 tbl vs 27).
+    while i < main_n {
+        a0 := F32x4::load_unaligned(pa)
+        a1 := F32x4::load_unaligned(pa.add(usize(4)))
+        a2 := F32x4::load_unaligned(pa.add(usize(8)))
+        s0 := U8x16::from_v128(a0.mul(a0).to_v128())
+        s1 := U8x16::from_v128(a1.mul(a1).to_v128())
+        s2 := U8x16::from_v128(a2.mul(a2).to_v128())
+        tx := F32x4::from_v128(s0.swizzle(mx0).to_v128().bit_or(s1.swizzle(mx1).to_v128()).bit_or(s2.swizzle(mx2).to_v128()))
+        ty := F32x4::from_v128(s0.swizzle(my0).to_v128().bit_or(s1.swizzle(my1).to_v128()).bit_or(s2.swizzle(my2).to_v128()))
+        tz := F32x4::from_v128(s0.swizzle(mz0).to_v128().bit_or(s1.swizzle(mz1).to_v128()).bit_or(s2.swizzle(mz2).to_v128()))
+        lsq := tx.add(ty).add(tz)
+        mut inv_raw := one.div(lsq.sqrt())
+        zm := U8x16::from_v128(zero.sub(lsq).to_v128()).movemask().bit_and(u32(0x8888))
+        if zm != u32(0x8888) {
+            m0 := if zm.bit_and(u32(0x0008)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m1 := if zm.bit_and(u32(0x0080)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m2 := if zm.bit_and(u32(0x0800)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m3 := if zm.bit_and(u32(0x8000)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            inv_raw = F32x4::from_v128(inv_raw.to_v128().bit_and(V128::new(m0, m1, m2, m3)))
+        }
+        inv := U8x16::from_v128(inv_raw.to_v128())
+        k0 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7)])).to_v128())
+        k1 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11)])).to_v128())
+        k2 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15)])).to_v128())
+        a0.mul(k0).store_unaligned(po)
+        a1.mul(k1).store_unaligned(po.add(usize(4)))
+        a2.mul(k2).store_unaligned(po.add(usize(8)))
+        pa = pa.add(usize(12))
+        po = po.add(usize(12))
+        i = i.wrapping_add(usize(4))
+    }
+    while i < n {
+        ax := pa.read()
+        ay := pa.add(usize(1)).read()
+        az := pa.add(usize(2)).read()
+        lsq := ax * ax + ay * ay + az * az
+        inv := if lsq > f32(0.0) { f32(1.0) / lsq.sqrt() } else { f32(0.0) }
+        po.write(ax * inv)
+        po.add(usize(1)).write(ay * inv)
+        po.add(usize(2)).write(az * inv)
+        pa = pa.add(usize(3))
+        po = po.add(usize(3))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec4_dot_batch(out: *mut f32, a: *const Vec4, b: *const Vec4, n: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out
+    me0 := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    me1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(8), u8(9), u8(10), u8(11)])
+    mo0 := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mo1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15)])
+    main_n := n.wrapping_sub(n % usize(4))
+    mut i := usize(0)
+    // Preload 4 pairs + 4-mask even/odd tree fold (0 bl, 0 spills, 4 masks vs 8).
+    while i < main_n {
+        a0 := F32x4::load_unaligned(pa)
+        a1 := F32x4::load_unaligned(pa.add(usize(4)))
+        a2 := F32x4::load_unaligned(pa.add(usize(8)))
+        a3 := F32x4::load_unaligned(pa.add(usize(12)))
+        b0 := F32x4::load_unaligned(pb)
+        b1 := F32x4::load_unaligned(pb.add(usize(4)))
+        b2 := F32x4::load_unaligned(pb.add(usize(8)))
+        b3 := F32x4::load_unaligned(pb.add(usize(12)))
+        p0 := U8x16::from_v128(a0.mul(b0).to_v128())
+        p1 := U8x16::from_v128(a1.mul(b1).to_v128())
+        p2 := U8x16::from_v128(a2.mul(b2).to_v128())
+        p3 := U8x16::from_v128(a3.mul(b3).to_v128())
+        s01 := U8x16::from_v128(
+            F32x4::from_v128(p0.swizzle(me0).to_v128().bit_or(p1.swizzle(me1).to_v128()))
+                .add(F32x4::from_v128(p0.swizzle(mo0).to_v128().bit_or(p1.swizzle(mo1).to_v128())))
+                .to_v128(),
+        )
+        s23 := U8x16::from_v128(
+            F32x4::from_v128(p2.swizzle(me0).to_v128().bit_or(p3.swizzle(me1).to_v128()))
+                .add(F32x4::from_v128(p2.swizzle(mo0).to_v128().bit_or(p3.swizzle(mo1).to_v128())))
+                .to_v128(),
+        )
+        F32x4::from_v128(s01.swizzle(me0).to_v128().bit_or(s23.swizzle(me1).to_v128()))
+            .add(F32x4::from_v128(s01.swizzle(mo0).to_v128().bit_or(s23.swizzle(mo1).to_v128())))
+            .store_unaligned(po)
+        pa = pa.add(usize(16))
+        pb = pb.add(usize(16))
+        po = po.add(usize(4))
+        i = i.wrapping_add(usize(4))
+    }
+    while i < n {
+        po.write(
+            (pa.read() * pb.read() + pa.add(usize(1)).read() * pb.add(usize(1)).read()) +
+                (pa.add(usize(2)).read() * pb.add(usize(2)).read() + pa.add(usize(3)).read() * pb.add(usize(3)).read()),
+        )
+        pa = pa.add(usize(4))
+        pb = pb.add(usize(4))
+        po = po.add(usize(1))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec4_fma_batch(out: *mut Vec4, a: *const Vec4, b: *const Vec4, c: *const Vec4, n: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut pc := c.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    main_n := n.wrapping_sub(n % usize(4))
+    mut i := usize(0)
+    while i < main_n {
+        r0 := F32x4::load_unaligned(pa).mul_add(F32x4::load_unaligned(pb), F32x4::load_unaligned(pc))
+        r1 := F32x4::load_unaligned(pa.add(usize(4))).mul_add(F32x4::load_unaligned(pb.add(usize(4))), F32x4::load_unaligned(pc.add(usize(4))))
+        r2 := F32x4::load_unaligned(pa.add(usize(8))).mul_add(F32x4::load_unaligned(pb.add(usize(8))), F32x4::load_unaligned(pc.add(usize(8))))
+        r3 := F32x4::load_unaligned(pa.add(usize(12))).mul_add(F32x4::load_unaligned(pb.add(usize(12))), F32x4::load_unaligned(pc.add(usize(12))))
+        r0.store_unaligned(po)
+        r1.store_unaligned(po.add(usize(4)))
+        r2.store_unaligned(po.add(usize(8)))
+        r3.store_unaligned(po.add(usize(12)))
+        pa = pa.add(usize(16))
+        pb = pb.add(usize(16))
+        pc = pc.add(usize(16))
+        po = po.add(usize(16))
+        i = i.wrapping_add(usize(4))
+    }
+    while i < n {
+        r := F32x4::load_unaligned(pa).mul_add(F32x4::load_unaligned(pb), F32x4::load_unaligned(pc))
+        r.store_unaligned(po)
+        pa = pa.add(usize(4))
+        pb = pb.add(usize(4))
+        pc = pc.add(usize(4))
+        po = po.add(usize(4))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec3a_dot_batch(out: *mut f32, a: *const Vec3A, b: *const Vec3A, n: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out
+    wmask := V128::new(u32(0xffffffff), u32(0xffffffff), u32(0xffffffff), u32(0))
+    me0 := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    me1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(8), u8(9), u8(10), u8(11)])
+    mo0 := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mo1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15)])
+    main_n := n.wrapping_sub(n % usize(4))
+    mut i := usize(0)
+    while i < main_n {
+        p0 := U8x16::from_v128(F32x4::load_unaligned(pa).mul(F32x4::load_unaligned(pb)).to_v128().bit_and(wmask))
+        p1 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(4))).mul(F32x4::load_unaligned(pb.add(usize(4)))).to_v128().bit_and(wmask))
+        p2 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(8))).mul(F32x4::load_unaligned(pb.add(usize(8)))).to_v128().bit_and(wmask))
+        p3 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(12))).mul(F32x4::load_unaligned(pb.add(usize(12)))).to_v128().bit_and(wmask))
+        s01 := U8x16::from_v128(
+            F32x4::from_v128(p0.swizzle(me0).to_v128().bit_or(p1.swizzle(me1).to_v128()))
+                .add(F32x4::from_v128(p0.swizzle(mo0).to_v128().bit_or(p1.swizzle(mo1).to_v128())))
+                .to_v128(),
+        )
+        s23 := U8x16::from_v128(
+            F32x4::from_v128(p2.swizzle(me0).to_v128().bit_or(p3.swizzle(me1).to_v128()))
+                .add(F32x4::from_v128(p2.swizzle(mo0).to_v128().bit_or(p3.swizzle(mo1).to_v128())))
+                .to_v128(),
+        )
+        F32x4::from_v128(s01.swizzle(me0).to_v128().bit_or(s23.swizzle(me1).to_v128()))
+            .add(F32x4::from_v128(s01.swizzle(mo0).to_v128().bit_or(s23.swizzle(mo1).to_v128())))
+            .store_unaligned(po)
+        pa = pa.add(usize(16))
+        pb = pb.add(usize(16))
+        po = po.add(usize(4))
+        i = i.wrapping_add(usize(4))
+    }
+    while i < n {
+        po.write(pa.read() * pb.read() + pa.add(usize(1)).read() * pb.add(usize(1)).read() + pa.add(usize(2)).read() * pb.add(usize(2)).read())
+        pa = pa.add(usize(4))
+        pb = pb.add(usize(4))
+        po = po.add(usize(1))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec3a_cross_batch(out: *mut Vec3A, a: *const Vec3A, b: *const Vec3A, n: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    wmask := V128::new(u32(0xffffffff), u32(0xffffffff), u32(0xffffffff), u32(0))
+    iyz := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11), u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15)])
+    izx := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15)])
+    main_n := n.wrapping_sub(n % usize(2))
+    mut i := usize(0)
+    while i < main_n {
+        a0 := U8x16::from_v128(F32x4::load_unaligned(pa).to_v128())
+        b0 := U8x16::from_v128(F32x4::load_unaligned(pb).to_v128())
+        r0 := F32x4::from_v128(a0.swizzle(iyz).to_v128()).mul(F32x4::from_v128(b0.swizzle(izx).to_v128()))
+            .sub(F32x4::from_v128(a0.swizzle(izx).to_v128()).mul(F32x4::from_v128(b0.swizzle(iyz).to_v128())))
+        a1 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(4))).to_v128())
+        b1 := U8x16::from_v128(F32x4::load_unaligned(pb.add(usize(4))).to_v128())
+        r1 := F32x4::from_v128(a1.swizzle(iyz).to_v128()).mul(F32x4::from_v128(b1.swizzle(izx).to_v128()))
+            .sub(F32x4::from_v128(a1.swizzle(izx).to_v128()).mul(F32x4::from_v128(b1.swizzle(iyz).to_v128())))
+        F32x4::from_v128(r0.to_v128().bit_and(wmask)).store_unaligned(po)
+        F32x4::from_v128(r1.to_v128().bit_and(wmask)).store_unaligned(po.add(usize(4)))
+        pa = pa.add(usize(8))
+        pb = pb.add(usize(8))
+        po = po.add(usize(8))
+        i = i.wrapping_add(usize(2))
+    }
+    while i < n {
+        a0 := U8x16::from_v128(F32x4::load_unaligned(pa).to_v128())
+        b0 := U8x16::from_v128(F32x4::load_unaligned(pb).to_v128())
+        r0 := F32x4::from_v128(a0.swizzle(iyz).to_v128()).mul(F32x4::from_v128(b0.swizzle(izx).to_v128()))
+            .sub(F32x4::from_v128(a0.swizzle(izx).to_v128()).mul(F32x4::from_v128(b0.swizzle(iyz).to_v128())))
+        F32x4::from_v128(r0.to_v128().bit_and(wmask)).store_unaligned(po)
+        pa = pa.add(usize(4))
+        pb = pb.add(usize(4))
+        po = po.add(usize(4))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec3a_normalize_batch(out: *mut Vec3A, a: *const Vec3A, n: usize) {
+    mut pa := a.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    zero := F32x4::zero()
+    one := F32x4::splat(f32(1.0))
+    wmask := V128::new(u32(0xffffffff), u32(0xffffffff), u32(0xffffffff), u32(0))
+    me0 := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    me1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(8), u8(9), u8(10), u8(11)])
+    mo0 := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mo1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15)])
+    main_n := n.wrapping_sub(n % usize(4))
+    mut i := usize(0)
+    while i < main_n {
+        v0 := F32x4::load_unaligned(pa)
+        v1 := F32x4::load_unaligned(pa.add(usize(4)))
+        v2 := F32x4::load_unaligned(pa.add(usize(8)))
+        v3 := F32x4::load_unaligned(pa.add(usize(12)))
+        p0 := U8x16::from_v128(v0.mul(v0).to_v128().bit_and(wmask))
+        p1 := U8x16::from_v128(v1.mul(v1).to_v128().bit_and(wmask))
+        p2 := U8x16::from_v128(v2.mul(v2).to_v128().bit_and(wmask))
+        p3 := U8x16::from_v128(v3.mul(v3).to_v128().bit_and(wmask))
+        s01 := U8x16::from_v128(
+            F32x4::from_v128(p0.swizzle(me0).to_v128().bit_or(p1.swizzle(me1).to_v128()))
+                .add(F32x4::from_v128(p0.swizzle(mo0).to_v128().bit_or(p1.swizzle(mo1).to_v128())))
+                .to_v128(),
+        )
+        s23 := U8x16::from_v128(
+            F32x4::from_v128(p2.swizzle(me0).to_v128().bit_or(p3.swizzle(me1).to_v128()))
+                .add(F32x4::from_v128(p2.swizzle(mo0).to_v128().bit_or(p3.swizzle(mo1).to_v128())))
+                .to_v128(),
+        )
+        lsq := F32x4::from_v128(s01.swizzle(me0).to_v128().bit_or(s23.swizzle(me1).to_v128()))
+            .add(F32x4::from_v128(s01.swizzle(mo0).to_v128().bit_or(s23.swizzle(mo1).to_v128())))
+        mut inv_raw := one.div(lsq.sqrt())
+        zm := U8x16::from_v128(zero.sub(lsq).to_v128()).movemask().bit_and(u32(0x8888))
+        if zm != u32(0x8888) {
+            m0 := if zm.bit_and(u32(0x0008)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m1 := if zm.bit_and(u32(0x0080)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m2 := if zm.bit_and(u32(0x0800)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m3 := if zm.bit_and(u32(0x8000)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            inv_raw = F32x4::from_v128(inv_raw.to_v128().bit_and(V128::new(m0, m1, m2, m3)))
+        }
+        inv := U8x16::from_v128(inv_raw.to_v128())
+        k0 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3)])).to_v128().bit_and(wmask))
+        k1 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7)])).to_v128().bit_and(wmask))
+        k2 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11)])).to_v128().bit_and(wmask))
+        k3 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15)])).to_v128().bit_and(wmask))
+        v0.mul(k0).store_unaligned(po)
+        v1.mul(k1).store_unaligned(po.add(usize(4)))
+        v2.mul(k2).store_unaligned(po.add(usize(8)))
+        v3.mul(k3).store_unaligned(po.add(usize(12)))
+        pa = pa.add(usize(16))
+        po = po.add(usize(16))
+        i = i.wrapping_add(usize(4))
+    }
+    while i < n {
+        ax := pa.read()
+        ay := pa.add(usize(1)).read()
+        az := pa.add(usize(2)).read()
+        lsq := ax * ax + ay * ay + az * az
+        inv := if lsq > f32(0.0) { f32(1.0) / lsq.sqrt() } else { f32(0.0) }
+        po.write(ax * inv)
+        po.add(usize(1)).write(ay * inv)
+        po.add(usize(2)).write(az * inv)
+        po.add(usize(3)).write(f32(0.0))
+        pa = pa.add(usize(4))
+        po = po.add(usize(4))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+// ---- Safe slice wrappers (no capability unsafe required in callers) ----
+
+@thread_safe
+pub fn vec3_dot_slice(out: &mut []f32, a: &[]Vec3, b: &[]Vec3) {
+    n := out.len.min(a.len).min(b.len)
+    if n == 0 { return }
+    unsafe { vec3_dot_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), usize(n)) }
+}
+
+@thread_safe
+pub fn vec3_cross_slice(out: &mut []Vec3, a: &[]Vec3, b: &[]Vec3) {
+    n := out.len.min(a.len).min(b.len)
+    if n == 0 { return }
+    unsafe { vec3_cross_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), usize(n)) }
+}
+
+@thread_safe
+pub fn vec3_normalize_slice(out: &mut []Vec3, a: &[]Vec3) {
+    n := out.len.min(a.len)
+    if n == 0 { return }
+    unsafe { vec3_normalize_batch(out.as_mut_ptr(), a.as_ptr(), usize(n)) }
+}
+
+@thread_safe
+pub fn vec4_dot_slice(out: &mut []f32, a: &[]Vec4, b: &[]Vec4) {
+    n := out.len.min(a.len).min(b.len)
+    if n == 0 { return }
+    unsafe { vec4_dot_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), usize(n)) }
+}
+
+@thread_safe
+pub fn vec4_fma_slice(out: &mut []Vec4, a: &[]Vec4, b: &[]Vec4, c: &[]Vec4) {
+    n := out.len.min(a.len).min(b.len).min(c.len)
+    if n == 0 { return }
+    unsafe { vec4_fma_batch(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c.as_ptr(), usize(n)) }
+}

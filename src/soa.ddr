@@ -1,0 +1,975 @@
+// AoSoA4 / SoA4 batch types and zero-horizontal-add vertical SIMD kernels.
+capability unsafe
+
+import std.simd.{ F32x4, U8x16, V128 }
+import .internal.{
+    acos_c5_x4,
+    acos_c7_x4,
+    deinterleave_vec3x4,
+    f32x4_cmp_ge,
+    f32x4_cmp_gt,
+    interleave_vec3x4,
+    select_f32x4,
+    sign_flip,
+    sign_mask,
+    sin_c7_x4,
+    sin_c9_x4,
+    transpose_4x4,
+}
+import .vec.{ Vec3, Vec4 }
+
+// ---- Vec3x4 (48B, 4 Vec3s, 100% lane efficiency, 0 horizontal adds) ----
+
+@repr(C, align(16))
+pub struct Vec3x4 {
+    x: F32x4,
+    y: F32x4,
+    z: F32x4,
+}
+
+impl Vec3x4 {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: F32x4, y: F32x4, z: F32x4) -> Self { Self { x: x, y: y, z: z } }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self {
+        z := F32x4::zero()
+        Self { x: z, y: z, z: z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn splat(v: Vec3) -> Self {
+        Self { x: F32x4::splat(v.x), y: F32x4::splat(v.y), z: F32x4::splat(v.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_vec3s(v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3) -> Self {
+        Self {
+            x: F32x4::new(v0.x, v1.x, v2.x, v3.x),
+            y: F32x4::new(v0.y, v1.y, v2.y, v3.y),
+            z: F32x4::new(v0.z, v1.z, v2.z, v3.z),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub unsafe fn load_unaligned_aos(p: *const Vec3) -> Self {
+        pf := p.cast<f32>()
+        (x, y, z) := deinterleave_vec3x4(
+            F32x4::load_unaligned(pf),
+            F32x4::load_unaligned(pf.add(usize(4))),
+            F32x4::load_unaligned(pf.add(usize(8))),
+        )
+        Self { x: x, y: y, z: z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub unsafe fn store_unaligned_aos(&self, p: *mut Vec3) {
+        (o0, o1, o2) := interleave_vec3x4(self.x, self.y, self.z)
+        po := p.cast<f32>().cast_mut()
+        o0.store_unaligned(po)
+        o1.store_unaligned(po.add(usize(4)))
+        o2.store_unaligned(po.add(usize(8)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn add(&self, other: Self) -> Self {
+        Self { x: self.x.add(other.x), y: self.y.add(other.y), z: self.z.add(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn sub(&self, other: Self) -> Self {
+        Self { x: self.x.sub(other.x), y: self.y.sub(other.y), z: self.z.sub(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, other: Self) -> Self {
+        Self { x: self.x.mul(other.x), y: self.y.mul(other.y), z: self.z.mul(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn div(&self, other: Self) -> Self {
+        Self { x: self.x.div(other.x), y: self.y.div(other.y), z: self.z.div(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul_add(&self, b: Self, c: Self) -> Self {
+        Self {
+            x: self.x.mul_add(b.x, c.x),
+            y: self.y.mul_add(b.y, c.y),
+            z: self.z.mul_add(b.z, c.z),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn scale(&self, s: F32x4) -> Self {
+        Self { x: self.x.mul(s), y: self.y.mul(s), z: self.z.mul(s) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn neg(&self) -> Self {
+        Self { x: self.x.neg(), y: self.y.neg(), z: self.z.neg() }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn abs(&self) -> Self {
+        Self { x: self.x.abs(), y: self.y.abs(), z: self.z.abs() }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn min(&self, other: Self) -> Self {
+        Self { x: self.x.min(other.x), y: self.y.min(other.y), z: self.z.min(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn max(&self, other: Self) -> Self {
+        Self { x: self.x.max(other.x), y: self.y.max(other.y), z: self.z.max(other.z) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> F32x4 {
+        ax := self.x
+        ay := self.y
+        az := self.z
+        az.mul_add(other.z, ay.mul_add(other.y, ax.mul(other.x)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn cross(&self, other: Self) -> Self {
+        ax := self.x
+        ay := self.y
+        az := self.z
+        bx := other.x
+        by := other.y
+        bz := other.z
+        Self {
+            x: ay.mul_add(bz, az.mul(by).neg()),
+            y: az.mul_add(bx, ax.mul(bz).neg()),
+            z: ax.mul_add(by, ay.mul(bx).neg()),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> F32x4 {
+        ax := self.x
+        ay := self.y
+        az := self.z
+        az.mul_add(az, ay.mul_add(ay, ax.mul(ax)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> F32x4 { self.length_sq().sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance_sq(&self, other: Self) -> F32x4 {
+        dx := self.x.sub(other.x)
+        dy := self.y.sub(other.y)
+        dz := self.z.sub(other.z)
+        dz.mul_add(dz, dy.mul_add(dy, dx.mul(dx)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance(&self, other: Self) -> F32x4 { self.distance_sq(other).sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        inv := F32x4::splat(f32(1.0)).div(self.length())
+        Self { x: self.x.mul(inv), y: self.y.mul(inv), z: self.z.mul(inv) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_zero(&self) -> Self {
+        zero := F32x4::zero()
+        lsq := self.length_sq()
+        inv := select_f32x4(f32x4_cmp_gt(lsq, zero), F32x4::splat(f32(1.0)).div(lsq.sqrt()), zero)
+        Self { x: self.x.mul(inv), y: self.y.mul(inv), z: self.z.mul(inv) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn lerp(&self, other: Self, t: F32x4) -> Self {
+        Self {
+            x: t.mul_add(other.x.sub(self.x), self.x),
+            y: t.mul_add(other.y.sub(self.y), self.y),
+            z: t.mul_add(other.z.sub(self.z), self.z),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn reflect(&self, normal: Self) -> Self {
+        d2 := self.dot(normal).mul(F32x4::splat(f32(2.0)))
+        Self {
+            x: self.x.sub(d2.mul(normal.x)),
+            y: self.y.sub(d2.mul(normal.y)),
+            z: self.z.sub(d2.mul(normal.z)),
+        }
+    }
+}
+
+// ---- Vec4x4 (64B, 4 Vec4s, pure vertical SIMD) ----
+
+@repr(C, align(16))
+pub struct Vec4x4 {
+    x: F32x4,
+    y: F32x4,
+    z: F32x4,
+    w: F32x4,
+}
+
+impl Vec4x4 {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: F32x4, y: F32x4, z: F32x4, w: F32x4) -> Self { Self { x: x, y: y, z: z, w: w } }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self {
+        z := F32x4::zero()
+        Self { x: z, y: z, z: z, w: z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn splat(v: Vec4) -> Self {
+        Self {
+            x: F32x4::splat(v.x()),
+            y: F32x4::splat(v.y()),
+            z: F32x4::splat(v.z()),
+            w: F32x4::splat(v.w()),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_vec4s(v0: Vec4, v1: Vec4, v2: Vec4, v3: Vec4) -> Self {
+        (x, y, z, w) := transpose_4x4(v0.v, v1.v, v2.v, v3.v)
+        Self { x: x, y: y, z: z, w: w }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub unsafe fn load_unaligned_aos(p: *const Vec4) -> Self {
+        pf := p.cast<f32>()
+        (x, y, z, w) := transpose_4x4(
+            F32x4::load_unaligned(pf),
+            F32x4::load_unaligned(pf.add(usize(4))),
+            F32x4::load_unaligned(pf.add(usize(8))),
+            F32x4::load_unaligned(pf.add(usize(12))),
+        )
+        Self { x: x, y: y, z: z, w: w }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub unsafe fn store_unaligned_aos(&self, p: *mut Vec4) {
+        (r0, r1, r2, r3) := transpose_4x4(self.x, self.y, self.z, self.w)
+        po := p.cast<f32>().cast_mut()
+        r0.store_unaligned(po)
+        r1.store_unaligned(po.add(usize(4)))
+        r2.store_unaligned(po.add(usize(8)))
+        r3.store_unaligned(po.add(usize(12)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn add(&self, other: Self) -> Self {
+        Self {
+            x: self.x.add(other.x),
+            y: self.y.add(other.y),
+            z: self.z.add(other.z),
+            w: self.w.add(other.w),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn sub(&self, other: Self) -> Self {
+        Self {
+            x: self.x.sub(other.x),
+            y: self.y.sub(other.y),
+            z: self.z.sub(other.z),
+            w: self.w.sub(other.w),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, other: Self) -> Self {
+        Self {
+            x: self.x.mul(other.x),
+            y: self.y.mul(other.y),
+            z: self.z.mul(other.z),
+            w: self.w.mul(other.w),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn div(&self, other: Self) -> Self {
+        Self {
+            x: self.x.div(other.x),
+            y: self.y.div(other.y),
+            z: self.z.div(other.z),
+            w: self.w.div(other.w),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul_add(&self, b: Self, c: Self) -> Self {
+        Self {
+            x: self.x.mul_add(b.x, c.x),
+            y: self.y.mul_add(b.y, c.y),
+            z: self.z.mul_add(b.z, c.z),
+            w: self.w.mul_add(b.w, c.w),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn scale(&self, s: F32x4) -> Self {
+        Self { x: self.x.mul(s), y: self.y.mul(s), z: self.z.mul(s), w: self.w.mul(s) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn neg(&self) -> Self {
+        Self { x: self.x.neg(), y: self.y.neg(), z: self.z.neg(), w: self.w.neg() }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn abs(&self) -> Self {
+        Self { x: self.x.abs(), y: self.y.abs(), z: self.z.abs(), w: self.w.abs() }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn min(&self, other: Self) -> Self {
+        Self {
+            x: self.x.min(other.x),
+            y: self.y.min(other.y),
+            z: self.z.min(other.z),
+            w: self.w.min(other.w),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn max(&self, other: Self) -> Self {
+        Self {
+            x: self.x.max(other.x),
+            y: self.y.max(other.y),
+            z: self.z.max(other.z),
+            w: self.w.max(other.w),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> F32x4 {
+        t0 := self.x.mul_add(other.x, self.y.mul(other.y))
+        t1 := self.z.mul_add(other.z, self.w.mul(other.w))
+        t0.add(t1)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> F32x4 {
+        t0 := self.x.mul_add(self.x, self.y.mul(self.y))
+        t1 := self.z.mul_add(self.z, self.w.mul(self.w))
+        t0.add(t1)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> F32x4 { self.length_sq().sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance_sq(&self, other: Self) -> F32x4 {
+        dx := self.x.sub(other.x)
+        dy := self.y.sub(other.y)
+        dz := self.z.sub(other.z)
+        dw := self.w.sub(other.w)
+        dx.mul_add(dx, dy.mul(dy)).add(dz.mul_add(dz, dw.mul(dw)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn distance(&self, other: Self) -> F32x4 { self.distance_sq(other).sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        inv := F32x4::splat(f32(1.0)).div(self.length())
+        Self { x: self.x.mul(inv), y: self.y.mul(inv), z: self.z.mul(inv), w: self.w.mul(inv) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_zero(&self) -> Self {
+        zero := F32x4::zero()
+        lsq := self.length_sq()
+        inv := select_f32x4(f32x4_cmp_gt(lsq, zero), F32x4::splat(f32(1.0)).div(lsq.sqrt()), zero)
+        Self { x: self.x.mul(inv), y: self.y.mul(inv), z: self.z.mul(inv), w: self.w.mul(inv) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn lerp(&self, other: Self, t: F32x4) -> Self {
+        Self {
+            x: t.mul_add(other.x.sub(self.x), self.x),
+            y: t.mul_add(other.y.sub(self.y), self.y),
+            z: t.mul_add(other.z.sub(self.z), self.z),
+            w: t.mul_add(other.w.sub(self.w), self.w),
+        }
+    }
+}
+
+// ---- Quatx4 (64B, 4 Hamilton unit quaternions, zero shuffles/branches) ----
+
+@repr(C, align(16))
+pub struct Quatx4 {
+    x: F32x4,
+    y: F32x4,
+    z: F32x4,
+    w: F32x4,
+}
+
+impl Quatx4 {
+    @inline(always)
+    @thread_safe
+    pub fn new(x: F32x4, y: F32x4, z: F32x4, w: F32x4) -> Self { Self { x: x, y: y, z: z, w: w } }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self {
+        z := F32x4::zero()
+        Self { x: z, y: z, z: z, w: z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn identity() -> Self {
+        z := F32x4::zero()
+        Self { x: z, y: z, z: z, w: F32x4::splat(f32(1.0)) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub unsafe fn load_unaligned_aos(p: *const F32x4) -> Self {
+        pf := p.cast<f32>()
+        (x, y, z, w) := transpose_4x4(
+            F32x4::load_unaligned(pf),
+            F32x4::load_unaligned(pf.add(usize(4))),
+            F32x4::load_unaligned(pf.add(usize(8))),
+            F32x4::load_unaligned(pf.add(usize(12))),
+        )
+        Self { x: x, y: y, z: z, w: w }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub unsafe fn store_unaligned_aos(&self, p: *mut F32x4) {
+        (r0, r1, r2, r3) := transpose_4x4(self.x, self.y, self.z, self.w)
+        po := p.cast<f32>().cast_mut()
+        r0.store_unaligned(po)
+        r1.store_unaligned(po.add(usize(4)))
+        r2.store_unaligned(po.add(usize(8)))
+        r3.store_unaligned(po.add(usize(12)))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn conjugate(&self) -> Self {
+        Self { x: self.x.neg(), y: self.y.neg(), z: self.z.neg(), w: self.w }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn dot(&self, other: Self) -> F32x4 {
+        t0 := self.x.mul_add(other.x, self.y.mul(other.y))
+        t1 := self.z.mul_add(other.z, self.w.mul(other.w))
+        t0.add(t1)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length_sq(&self) -> F32x4 {
+        t0 := self.x.mul_add(self.x, self.y.mul(self.y))
+        t1 := self.z.mul_add(self.z, self.w.mul(self.w))
+        t0.add(t1)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn length(&self) -> F32x4 { self.length_sq().sqrt() }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        inv := F32x4::splat(f32(1.0)).div(self.length())
+        Self { x: self.x.mul(inv), y: self.y.mul(inv), z: self.z.mul(inv), w: self.w.mul(inv) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize_or_identity(&self) -> Self {
+        zero := F32x4::zero()
+        one := F32x4::splat(f32(1.0))
+        lsq := self.length_sq()
+        m := f32x4_cmp_gt(lsq, zero)
+        inv := select_f32x4(m, one.div(lsq.sqrt()), zero)
+        Self {
+            x: select_f32x4(m, self.x.mul(inv), zero),
+            y: select_f32x4(m, self.y.mul(inv), zero),
+            z: select_f32x4(m, self.z.mul(inv), zero),
+            w: select_f32x4(m, self.w.mul(inv), one),
+        }
+    }
+
+    // Pure vertical Hamilton product (0 shuffles, 0 sign masks, balanced tree).
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, other: Self) -> Self {
+        ax := self.x
+        ay := self.y
+        az := self.z
+        aw := self.w
+        bx := other.x
+        by := other.y
+        bz := other.z
+        bw := other.w
+        rx := aw.mul_add(bx, ax.mul(bw)).add(ay.mul_add(bz, az.mul(by).neg()))
+        ry := aw.mul_add(by, ay.mul(bw)).add(az.mul_add(bx, ax.mul(bz).neg()))
+        rz := aw.mul_add(bz, az.mul(bw)).add(ax.mul_add(by, ay.mul(bx).neg()))
+        rw := aw.mul_add(bw, ax.mul(bx).neg()).sub(ay.mul_add(by, az.mul(bz)))
+        Self { x: rx, y: ry, z: rz, w: rw }
+    }
+
+    // Vertical 2-cross Rodrigues rotation of 4 Vec3s by 4 unit quaternions.
+    @inline(always)
+    @thread_safe
+    pub fn rotate_vec3x4(&self, v: Vec3x4) -> Vec3x4 {
+        qx := self.x
+        qy := self.y
+        qz := self.z
+        qw := self.w
+        vx := v.x
+        vy := v.y
+        vz := v.z
+        c1x := qy.mul_add(vz, qz.mul(vy).neg())
+        c1y := qz.mul_add(vx, qx.mul(vz).neg())
+        c1z := qx.mul_add(vy, qy.mul(vx).neg())
+        tx := c1x.add(c1x)
+        ty := c1y.add(c1y)
+        tz := c1z.add(c1z)
+        c2x := qy.mul_add(tz, qz.mul(ty).neg())
+        c2y := qz.mul_add(tx, qx.mul(tz).neg())
+        c2z := qx.mul_add(ty, qy.mul(tx).neg())
+        Vec3x4 {
+            x: qw.mul_add(tx, vx).add(c2x),
+            y: qw.mul_add(ty, vy).add(c2y),
+            z: qw.mul_add(tz, vz).add(c2z),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn nlerp(&self, other: Self, t: F32x4) -> Self {
+        d := self.dot(other)
+        sb := d.to_v128().bit_and(sign_mask())
+        one := F32x4::splat(f32(1.0))
+        k0 := one.sub(t)
+        k1 := sign_flip(t, sb)
+        rx := self.x.mul_add(k0, other.x.mul(k1))
+        ry := self.y.mul_add(k0, other.y.mul(k1))
+        rz := self.z.mul_add(k0, other.z.mul(k1))
+        rw := self.w.mul_add(k0, other.w.mul(k1))
+        inv := one.div(rx.mul_add(rx, ry.mul(ry)).add(rz.mul_add(rz, rw.mul(rw))).sqrt())
+        Self { x: rx.mul(inv), y: ry.mul(inv), z: rz.mul(inv), w: rw.mul(inv) }
+    }
+
+    // Branchless zero-libm slerp (ACOS_C7 + SIN_C9, f32 max err 3.71e-7).
+    @inline(always)
+    @thread_safe
+    pub fn slerp(&self, other: Self, t: F32x4) -> Self {
+        one := F32x4::splat(f32(1.0))
+        d_raw := self.dot(other)
+        sb := d_raw.to_v128().bit_and(sign_mask())
+        d := d_raw.abs().min(one)
+        q1x := sign_flip(other.x, sb)
+        q1y := sign_flip(other.y, sb)
+        q1z := sign_flip(other.z, sb)
+        q1w := sign_flip(other.w, sb)
+
+        omd := one.sub(d).max(F32x4::zero())
+        inv_sin := one.div(omd.mul(one.add(d)).sqrt())
+        theta := acos_c7_x4(d)
+        omt := one.sub(t)
+        s0 := sin_c9_x4(omt.mul(theta)).mul(inv_sin)
+        s1 := sin_c9_x4(t.mul(theta)).mul(inv_sin)
+
+        sx := self.x.mul_add(s0, q1x.mul(s1))
+        sy := self.y.mul_add(s0, q1y.mul(s1))
+        sz := self.z.mul_add(s0, q1z.mul(s1))
+        sw := self.w.mul_add(s0, q1w.mul(s1))
+
+        // Nlerp path for d > 0.9995 (branchless select)
+        nx := self.x.mul_add(omt, q1x.mul(t))
+        ny := self.y.mul_add(omt, q1y.mul(t))
+        nz := self.z.mul_add(omt, q1z.mul(t))
+        nw := self.w.mul_add(omt, q1w.mul(t))
+        ninv := one.div(nx.mul_add(nx, ny.mul(ny)).add(nz.mul_add(nz, nw.mul(nw))).sqrt())
+        use_nlerp := f32x4_cmp_gt(d, F32x4::splat(f32(0.9995)))
+
+        Self {
+            x: select_f32x4(use_nlerp, nx.mul(ninv), sx),
+            y: select_f32x4(use_nlerp, ny.mul(ninv), sy),
+            z: select_f32x4(use_nlerp, nz.mul(ninv), sz),
+            w: select_f32x4(use_nlerp, nw.mul(ninv), sw),
+        }
+    }
+
+    // Branchless fast zero-libm slerp (ACOS_C5 + SIN_C7, f32 max err 8.96e-6).
+    @inline(always)
+    @thread_safe
+    pub fn slerp_fast(&self, other: Self, t: F32x4) -> Self {
+        one := F32x4::splat(f32(1.0))
+        d_raw := self.dot(other)
+        sb := d_raw.to_v128().bit_and(sign_mask())
+        d := d_raw.abs().min(one)
+        q1x := sign_flip(other.x, sb)
+        q1y := sign_flip(other.y, sb)
+        q1z := sign_flip(other.z, sb)
+        q1w := sign_flip(other.w, sb)
+
+        omd := one.sub(d).max(F32x4::zero())
+        inv_sin := one.div(omd.mul(one.add(d)).sqrt())
+        theta := acos_c5_x4(d)
+        omt := one.sub(t)
+        s0 := sin_c7_x4(omt.mul(theta)).mul(inv_sin)
+        s1 := sin_c7_x4(t.mul(theta)).mul(inv_sin)
+
+        sx := self.x.mul_add(s0, q1x.mul(s1))
+        sy := self.y.mul_add(s0, q1y.mul(s1))
+        sz := self.z.mul_add(s0, q1z.mul(s1))
+        sw := self.w.mul_add(s0, q1w.mul(s1))
+
+        nx := self.x.mul_add(omt, q1x.mul(t))
+        ny := self.y.mul_add(omt, q1y.mul(t))
+        nz := self.z.mul_add(omt, q1z.mul(t))
+        nw := self.w.mul_add(omt, q1w.mul(t))
+        ninv := one.div(nx.mul_add(nx, ny.mul(ny)).add(nz.mul_add(nz, nw.mul(nw))).sqrt())
+        use_nlerp := f32x4_cmp_gt(d, F32x4::splat(f32(0.9995)))
+
+        Self {
+            x: select_f32x4(use_nlerp, nx.mul(ninv), sx),
+            y: select_f32x4(use_nlerp, ny.mul(ninv), sy),
+            z: select_f32x4(use_nlerp, nz.mul(ninv), sz),
+            w: select_f32x4(use_nlerp, nw.mul(ninv), sw),
+        }
+    }
+}
+
+// ---- Sphere4 (64B, 4 bounding spheres packed SoA for branchless frustum culling) ----
+
+@repr(C, align(16))
+pub struct Sphere4 {
+    cx: F32x4,
+    cy: F32x4,
+    cz: F32x4,
+    r: F32x4,
+}
+
+impl Sphere4 {
+    @inline(always)
+    @thread_safe
+    pub fn new(cx: F32x4, cy: F32x4, cz: F32x4, r: F32x4) -> Self {
+        Self { cx: cx, cy: cy, cz: cz, r: r }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self {
+        z := F32x4::zero()
+        Self { cx: z, cy: z, cz: z, r: z }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub unsafe fn load_unaligned_aos(p: *const Vec4) -> Self {
+        pf := p.cast<f32>()
+        (cx, cy, cz, r) := transpose_4x4(
+            F32x4::load_unaligned(pf),
+            F32x4::load_unaligned(pf.add(usize(4))),
+            F32x4::load_unaligned(pf.add(usize(8))),
+            F32x4::load_unaligned(pf.add(usize(12))),
+        )
+        Self { cx: cx, cy: cy, cz: cz, r: r }
+    }
+
+    // Returns signed distance + radius (non-negative iff sphere intersects/is inside plane).
+    @inline(always)
+    @thread_safe
+    pub fn plane_margin(&self, nx: F32x4, ny: F32x4, nz: F32x4, d: F32x4) -> F32x4 {
+        nx.mul_add(self.cx, ny.mul_add(self.cy, nz.mul_add(self.cz, d))).add(self.r)
+    }
+
+    // Returns full-lane mask (0xFFFFFFFF inside/intersecting, 0x00000000 outside).
+    @inline(always)
+    @thread_safe
+    pub fn inside_plane_mask(&self, nx: F32x4, ny: F32x4, nz: F32x4, d: F32x4) -> V128 {
+        f32x4_cmp_ge(self.plane_margin(nx, ny, nz, d), F32x4::zero())
+    }
+
+    // Pairwise sphere-sphere overlap mask (0xFFFFFFFF if intersecting).
+    @inline(always)
+    @thread_safe
+    pub fn intersects_sphere4(&self, other: Self) -> V128 {
+        dx := self.cx.sub(other.cx)
+        dy := self.cy.sub(other.cy)
+        dz := self.cz.sub(other.cz)
+        dist_sq := dz.mul_add(dz, dy.mul_add(dy, dx.mul(dx)))
+        rs := self.r.add(other.r)
+        f32x4_cmp_ge(rs.mul(rs), dist_sq)
+    }
+}
+
+// ---- Pure SoA4 batch kernels (zero transpose, zero horizontal adds) ----
+
+@thread_safe
+pub unsafe fn vec3x4_dot_batch(out: *mut F32x4, a: *const Vec3x4, b: *const Vec3x4, count4: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    main_n := count4.wrapping_sub(count4 % usize(2))
+    mut i := usize(0)
+    while i < main_n {
+        ax0 := F32x4::load_unaligned(pa)
+        ay0 := F32x4::load_unaligned(pa.add(usize(4)))
+        az0 := F32x4::load_unaligned(pa.add(usize(8)))
+        bx0 := F32x4::load_unaligned(pb)
+        by0 := F32x4::load_unaligned(pb.add(usize(4)))
+        bz0 := F32x4::load_unaligned(pb.add(usize(8)))
+
+        ax1 := F32x4::load_unaligned(pa.add(usize(12)))
+        ay1 := F32x4::load_unaligned(pa.add(usize(16)))
+        az1 := F32x4::load_unaligned(pa.add(usize(20)))
+        bx1 := F32x4::load_unaligned(pb.add(usize(12)))
+        by1 := F32x4::load_unaligned(pb.add(usize(16)))
+        bz1 := F32x4::load_unaligned(pb.add(usize(20)))
+
+        r0 := az0.mul_add(bz0, ay0.mul_add(by0, ax0.mul(bx0)))
+        r1 := az1.mul_add(bz1, ay1.mul_add(by1, ax1.mul(bx1)))
+        r0.store_unaligned(po)
+        r1.store_unaligned(po.add(usize(4)))
+        pa = pa.add(usize(24))
+        pb = pb.add(usize(24))
+        po = po.add(usize(8))
+        i = i.wrapping_add(usize(2))
+    }
+    while i < count4 {
+        ax := F32x4::load_unaligned(pa)
+        ay := F32x4::load_unaligned(pa.add(usize(4)))
+        az := F32x4::load_unaligned(pa.add(usize(8)))
+        bx := F32x4::load_unaligned(pb)
+        by := F32x4::load_unaligned(pb.add(usize(4)))
+        bz := F32x4::load_unaligned(pb.add(usize(8)))
+        az.mul_add(bz, ay.mul_add(by, ax.mul(bx))).store_unaligned(po)
+        pa = pa.add(usize(12))
+        pb = pb.add(usize(12))
+        po = po.add(usize(4))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec3x4_cross_batch(out: *mut Vec3x4, a: *const Vec3x4, b: *const Vec3x4, count4: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+    while i < count4 {
+        ax := F32x4::load_unaligned(pa)
+        ay := F32x4::load_unaligned(pa.add(usize(4)))
+        az := F32x4::load_unaligned(pa.add(usize(8)))
+        bx := F32x4::load_unaligned(pb)
+        by := F32x4::load_unaligned(pb.add(usize(4)))
+        bz := F32x4::load_unaligned(pb.add(usize(8)))
+        ay.mul_add(bz, az.mul(by).neg()).store_unaligned(po)
+        az.mul_add(bx, ax.mul(bz).neg()).store_unaligned(po.add(usize(4)))
+        ax.mul_add(by, ay.mul(bx).neg()).store_unaligned(po.add(usize(8)))
+        pa = pa.add(usize(12))
+        pb = pb.add(usize(12))
+        po = po.add(usize(12))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn vec3x4_normalize_batch(out: *mut Vec3x4, a: *const Vec3x4, count4: usize) {
+    mut pa := a.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    zero := F32x4::zero()
+    one := F32x4::splat(f32(1.0))
+    mut i := usize(0)
+    while i < count4 {
+        ax := F32x4::load_unaligned(pa)
+        ay := F32x4::load_unaligned(pa.add(usize(4)))
+        az := F32x4::load_unaligned(pa.add(usize(8)))
+        lsq := az.mul_add(az, ay.mul_add(ay, ax.mul(ax)))
+        inv := select_f32x4(f32x4_cmp_gt(lsq, zero), one.div(lsq.sqrt()), zero)
+        ax.mul(inv).store_unaligned(po)
+        ay.mul(inv).store_unaligned(po.add(usize(4)))
+        az.mul(inv).store_unaligned(po.add(usize(8)))
+        pa = pa.add(usize(12))
+        po = po.add(usize(12))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn quatx4_mul_batch(out: *mut Quatx4, a: *const Quatx4, b: *const Quatx4, count4: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+    // Flat F32x4 locals avoid 64B Quatx4 stack zero-init and sret call to Quatx4::mul.
+    while i < count4 {
+        ax := F32x4::load_unaligned(pa)
+        ay := F32x4::load_unaligned(pa.add(usize(4)))
+        az := F32x4::load_unaligned(pa.add(usize(8)))
+        aw := F32x4::load_unaligned(pa.add(usize(12)))
+        bx := F32x4::load_unaligned(pb)
+        by := F32x4::load_unaligned(pb.add(usize(4)))
+        bz := F32x4::load_unaligned(pb.add(usize(8)))
+        bw := F32x4::load_unaligned(pb.add(usize(12)))
+        rx := aw.mul_add(bx, ax.mul(bw)).add(ay.mul_add(bz, az.mul(by).neg()))
+        ry := aw.mul_add(by, ay.mul(bw)).add(az.mul_add(bx, ax.mul(bz).neg()))
+        rz := aw.mul_add(bz, az.mul(bw)).add(ax.mul_add(by, ay.mul(bx).neg()))
+        rw := aw.mul_add(bw, ax.mul(bx).neg()).sub(ay.mul_add(by, az.mul(bz)))
+        rx.store_unaligned(po)
+        ry.store_unaligned(po.add(usize(4)))
+        rz.store_unaligned(po.add(usize(8)))
+        rw.store_unaligned(po.add(usize(12)))
+        pa = pa.add(usize(16))
+        pb = pb.add(usize(16))
+        po = po.add(usize(16))
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@thread_safe
+pub unsafe fn quatx4_slerp_batch(out: *mut Quatx4, a: *const Quatx4, b: *const Quatx4, t: *const F32x4, count4: usize) {
+    mut pa := a.cast<f32>()
+    mut pb := b.cast<f32>()
+    mut pt := t.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+    // Low-register-pressure pass + Estrin minimax ACOS_C7/SIN_C9:
+    // keeps peak live Q-regs <= 10 (eliminates ~100 stack spills and v18 bounces).
+    while i < count4 {
+        d_raw := F32x4::load_unaligned(pa)
+            .mul(F32x4::load_unaligned(pb))
+            .add(F32x4::load_unaligned(pa.add(usize(4))).mul(F32x4::load_unaligned(pb.add(usize(4)))))
+            .add(
+                F32x4::load_unaligned(pa.add(usize(8)))
+                    .mul(F32x4::load_unaligned(pb.add(usize(8))))
+                    .add(F32x4::load_unaligned(pa.add(usize(12))).mul(F32x4::load_unaligned(pb.add(usize(12))))),
+            )
+        sb := d_raw.to_v128().bit_and(V128::splat_u32(u32(0x8000_0000)))
+        one := F32x4::splat(f32(1.0))
+        d := d_raw.abs().min(one)
+        omd := one.sub(d).max(F32x4::zero())
+        inv_sin := one.div(omd.mul(one.add(d)).sqrt())
+
+        // Estrin ACOS_C7(d) — depth 3 vs 7 sequential Horner steps, zero v18 bounce.
+        d2 := d.mul(d)
+        d4 := d2.mul(d2)
+        a01 := F32x4::splat(f32(1.570796314)).add(d.mul(F32x4::splat(f32(-0.214599890))))
+        a23 := F32x4::splat(f32(0.088999215)).add(d.mul(F32x4::splat(f32(-0.050312447))))
+        a45 := F32x4::splat(f32(0.031334391)).add(d.mul(F32x4::splat(f32(-0.017807233))))
+        a67 := F32x4::splat(f32(0.007244052)).add(d.mul(F32x4::splat(f32(-0.001441046))))
+        ap := a01.add(d2.mul(a23)).add(d4.mul(a45.add(d2.mul(a67))))
+        theta := omd.sqrt().mul(ap)
+
+        tv := F32x4::load_unaligned(pt)
+        omt := one.sub(tv)
+        x0 := omt.mul(theta)
+        x02 := x0.mul(x0)
+        x04 := x02.mul(x02)
+        sp0 := F32x4::splat(f32(0.9999999768))
+            .add(x02.mul(F32x4::splat(f32(-0.1666664775))))
+            .add(x04.mul(F32x4::splat(f32(0.0083329016)).add(x02.mul(F32x4::splat(f32(-0.0001980100))))))
+            .add(x04.mul(x04).mul(F32x4::splat(f32(0.0000025907))))
+        s0 := x0.mul(sp0).mul(inv_sin)
+
+        x1 := tv.mul(theta)
+        x12 := x1.mul(x1)
+        x14 := x12.mul(x12)
+        sp1 := F32x4::splat(f32(0.9999999768))
+            .add(x12.mul(F32x4::splat(f32(-0.1666664775))))
+            .add(x14.mul(F32x4::splat(f32(0.0083329016)).add(x12.mul(F32x4::splat(f32(-0.0001980100))))))
+            .add(x14.mul(x14).mul(F32x4::splat(f32(0.0000025907))))
+        s1 := x1.mul(sp1).mul(inv_sin)
+
+        // Reload a/b from L1 to stay under Dunder's 13 allocatable V-regs.
+        nm := U8x16::from_v128(F32x4::splat(f32(0.9995)).sub(d).to_v128()).movemask().bit_and(u32(0x8888))
+        mut rx := F32x4::load_unaligned(pa).mul(s0).add(F32x4::from_v128(F32x4::load_unaligned(pb).to_v128().bit_xor(sb)).mul(s1))
+        mut ry := F32x4::load_unaligned(pa.add(usize(4))).mul(s0).add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(4))).to_v128().bit_xor(sb)).mul(s1))
+        mut rz := F32x4::load_unaligned(pa.add(usize(8))).mul(s0).add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(8))).to_v128().bit_xor(sb)).mul(s1))
+        mut rw := F32x4::load_unaligned(pa.add(usize(12))).mul(s0).add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(12))).to_v128().bit_xor(sb)).mul(s1))
+
+        if nm != u32(0) {
+            m0 := if nm.bit_and(u32(0x0008)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m1 := if nm.bit_and(u32(0x0080)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m2 := if nm.bit_and(u32(0x0800)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            m3 := if nm.bit_and(u32(0x8000)) != u32(0) { u32(0xffffffff) } else { u32(0) }
+            mv := V128::new(m0, m1, m2, m3)
+            nx := F32x4::load_unaligned(pa).mul(omt).add(F32x4::from_v128(F32x4::load_unaligned(pb).to_v128().bit_xor(sb)).mul(tv))
+            ny := F32x4::load_unaligned(pa.add(usize(4))).mul(omt).add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(4))).to_v128().bit_xor(sb)).mul(tv))
+            nz := F32x4::load_unaligned(pa.add(usize(8))).mul(omt).add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(8))).to_v128().bit_xor(sb)).mul(tv))
+            nw := F32x4::load_unaligned(pa.add(usize(12))).mul(omt).add(F32x4::from_v128(F32x4::load_unaligned(pb.add(usize(12))).to_v128().bit_xor(sb)).mul(tv))
+            ninv := one.div(nx.mul(nx).add(ny.mul(ny)).add(nz.mul(nz).add(nw.mul(nw))).sqrt())
+            rx = F32x4::from_v128(rx.to_v128().bit_xor(mv.bit_and(nx.mul(ninv).to_v128().bit_xor(rx.to_v128()))))
+            ry = F32x4::from_v128(ry.to_v128().bit_xor(mv.bit_and(ny.mul(ninv).to_v128().bit_xor(ry.to_v128()))))
+            rz = F32x4::from_v128(rz.to_v128().bit_xor(mv.bit_and(nz.mul(ninv).to_v128().bit_xor(rz.to_v128()))))
+            rw = F32x4::from_v128(rw.to_v128().bit_xor(mv.bit_and(nw.mul(ninv).to_v128().bit_xor(rw.to_v128()))))
+        }
+        rx.store_unaligned(po)
+        ry.store_unaligned(po.add(usize(4)))
+        rz.store_unaligned(po.add(usize(8)))
+        rw.store_unaligned(po.add(usize(12)))
+        pa = pa.add(usize(16))
+        pb = pb.add(usize(16))
+        pt = pt.add(usize(4))
+        po = po.add(usize(16))
+        i = i.wrapping_add(usize(1))
+    }
+}

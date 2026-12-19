@@ -1,0 +1,320 @@
+// Shared SPEC.md PRNG, input generators, anti-DCE sinks, timing stats, and JSON emitter.
+capability stdio, unsafe
+
+import std.math
+import std.time
+
+pub const SEED_BASE: u32 = u32(0x1357_9B00)
+pub const RIVAL_PI: f32 = f32(3.14159265358979323846)
+pub const RIVAL_TWO_PI: f32 = f32(6.28318530717958647692)
+pub const WARMUP_SAMPLES: usize = usize(5)
+pub const TIMED_SAMPLES: usize = usize(15)
+pub const TARGET_SAMPLE_NS: f64 = 2500000.0
+
+static mut SINK_U64: u64 = u64(0)
+
+@inline(never)
+pub fn sink_u64(v: u64) {
+    unsafe { SINK_U64 = SINK_U64.bit_xor(v) }
+}
+
+@inline(never)
+pub fn sink_f32(v: f32) {
+    unsafe { SINK_U64 = SINK_U64.bit_xor(u64(v.to_u32_bits())) }
+}
+
+@inline(never)
+pub fn sink_f32_arr_ptr(p: *const f32) {
+    unsafe { SINK_U64 = SINK_U64.bit_xor(u64(p.read().to_u32_bits())) }
+}
+
+@inline(never)
+pub fn now_ns() -> i64 {
+    time.monotonic_ns()
+}
+
+pub fn read_sink() -> u64 {
+    unsafe { SINK_U64 }
+}
+
+pub struct Rng {
+    state: u32,
+}
+
+impl Rng {
+    pub fn new(id: u32) -> Self {
+        Self { state: SEED_BASE.wrapping_add(id) }
+    }
+
+    @inline(always)
+    pub fn next_u32(&mut self) -> u32 {
+        mut x := self.state
+        x = x.bit_xor(x.shl(u32(13)))
+        x = x.bit_xor(x.shr(u32(17)))
+        x = x.bit_xor(x.shl(u32(5)))
+        self.state = x
+        x
+    }
+
+    @inline(always)
+    pub fn next_f32_01(&mut self) -> f32 {
+        u := self.next_u32().shr(u32(8))
+        f32(u) * (f32(1.0) / f32(16777216.0))
+    }
+
+    @inline(always)
+    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32_01()
+    }
+
+    @inline(always)
+    pub fn vec3(&mut self, lo: f32, hi: f32) -> [f32; 3] {
+        x := self.range(lo, hi)
+        y := self.range(lo, hi)
+        z := self.range(lo, hi)
+        [x, y, z]
+    }
+
+    @inline(always)
+    pub fn vec3_nonzero(&mut self, lo: f32, hi: f32) -> [f32; 3] {
+        mut v := self.vec3(lo, hi)
+        if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < f32(0.01) {
+            v[0] = v[0] + f32(1.0)
+        }
+        v
+    }
+
+    @inline(always)
+    pub fn vec4(&mut self, lo: f32, hi: f32) -> [f32; 4] {
+        x := self.range(lo, hi)
+        y := self.range(lo, hi)
+        z := self.range(lo, hi)
+        w := self.range(lo, hi)
+        [x, y, z, w]
+    }
+
+    @inline(always)
+    pub fn unit_quat(&mut self) -> [f32; 4] {
+        u1 := self.next_f32_01()
+        u2 := self.range(f32(0.0), RIVAL_TWO_PI)
+        u3 := self.range(f32(0.0), RIVAL_TWO_PI)
+        r1 := (f32(1.0) - u1).sqrt()
+        r2 := u1.sqrt()
+        x := r1 * f32(math.sin(f64(u2)))
+        y := r1 * f32(math.cos(f64(u2)))
+        z := r2 * f32(math.sin(f64(u3)))
+        w := r2 * f32(math.cos(f64(u3)))
+        [x, y, z, w]
+    }
+
+    @inline(always)
+    pub fn quat_nonzero(&mut self) -> [f32; 4] {
+        mut q := self.vec4(f32(-10.0), f32(10.0))
+        if q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] < f32(0.01) {
+            q[3] = q[3] + f32(1.0)
+        }
+        q
+    }
+
+    @inline(always)
+    pub fn mat4_non_affine_inv(&mut self) -> [f32; 16] {
+        mut m: [f32; 16] = [f32(0.0); 16]
+        mut col := usize(0)
+        while col < usize(4) {
+            mut row := usize(0)
+            while row < usize(4) {
+                if col == row {
+                    m[col * usize(4) + row] = self.range(f32(2.0), f32(3.5))
+                } else {
+                    m[col * usize(4) + row] = self.range(f32(-0.4), f32(0.4))
+                }
+                row = row + usize(1)
+            }
+            col = col + usize(1)
+        }
+        m
+    }
+
+    @inline(always)
+    pub fn mat4_affine(&mut self) -> [f32; 16] {
+        t := self.vec3(f32(-50.0), f32(50.0))
+        q := self.unit_quat()
+        s := self.vec3(f32(0.5), f32(2.5))
+        mut m := quat_to_mat4_ref(q)
+        m[0] = m[0] * s[0]
+        m[1] = m[1] * s[0]
+        m[2] = m[2] * s[0]
+        m[4] = m[4] * s[1]
+        m[5] = m[5] * s[1]
+        m[6] = m[6] * s[1]
+        m[8] = m[8] * s[2]
+        m[9] = m[9] * s[2]
+        m[10] = m[10] * s[2]
+        m[12] = t[0]
+        m[13] = t[1]
+        m[14] = t[2]
+        m[15] = f32(1.0)
+        m
+    }
+
+    @inline(always)
+    pub fn mat4_rot(&mut self) -> [f32; 16] {
+        q := self.unit_quat()
+        quat_to_mat4_ref(q)
+    }
+}
+
+pub fn quat_to_mat4_ref(q: [f32; 4]) -> [f32; 16] {
+    x := q[0]
+    y := q[1]
+    z := q[2]
+    w := q[3]
+    x2 := x + x
+    y2 := y + y
+    z2 := z + z
+    xx := x * x2
+    xy := x * y2
+    xz := x * z2
+    yy := y * y2
+    yz := y * z2
+    zz := z * z2
+    wx := w * x2
+    wy := w * y2
+    wz := w * z2
+    [
+        f32(1.0) - (yy + zz), xy + wz, xz - wy, f32(0.0),
+        xy - wz, f32(1.0) - (xx + zz), yz + wx, f32(0.0),
+        xz + wy, yz - wx, f32(1.0) - (xx + yy), f32(0.0),
+        f32(0.0), f32(0.0), f32(0.0), f32(1.0),
+    ]
+}
+
+pub fn mul_mat4_ref(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    mut out: [f32; 16] = [f32(0.0); 16]
+    mut c := usize(0)
+    while c < usize(4) {
+        mut r := usize(0)
+        while r < usize(4) {
+            out[c * usize(4) + r] = a[r] * b[c * usize(4)] +
+                a[usize(4) + r] * b[c * usize(4) + usize(1)] +
+                a[usize(8) + r] * b[c * usize(4) + usize(2)] +
+                a[usize(12) + r] * b[c * usize(4) + usize(3)]
+            r = r + usize(1)
+        }
+        c = c + usize(1)
+    }
+    out
+}
+
+pub fn gen_frustum_planes_ref() -> [[f32; 4]; 6] {
+    eye := [f32(0.0), f32(5.0), f32(20.0)]
+    center := [f32(0.0), f32(0.0), f32(0.0)]
+    up := [f32(0.0), f32(1.0), f32(0.0)]
+    fov_y := f32(1.04719755)
+    aspect := f32(16.0) / f32(9.0)
+    zn := f32(0.1)
+    zf := f32(500.0)
+    fv := f32(1.0) / f32(math.tan(f64(fov_y * f32(0.5))))
+    proj: [f32; 16] = [
+        fv / aspect, f32(0.0), f32(0.0), f32(0.0),
+        f32(0.0), fv, f32(0.0), f32(0.0),
+        f32(0.0), f32(0.0), zf / (zn - zf), f32(-1.0),
+        f32(0.0), f32(0.0), (zn * zf) / (zn - zf), f32(0.0),
+    ]
+    df := [center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]]
+    fl := (df[0] * df[0] + df[1] * df[1] + df[2] * df[2]).sqrt()
+    f := [df[0] / fl, df[1] / fl, df[2] / fl]
+    cs := [
+        f[1] * up[2] - f[2] * up[1],
+        f[2] * up[0] - f[0] * up[2],
+        f[0] * up[1] - f[1] * up[0],
+    ]
+    sl := (cs[0] * cs[0] + cs[1] * cs[1] + cs[2] * cs[2]).sqrt()
+    s := [cs[0] / sl, cs[1] / sl, cs[2] / sl]
+    u := [
+        s[1] * f[2] - s[2] * f[1],
+        s[2] * f[0] - s[0] * f[2],
+        s[0] * f[1] - s[1] * f[0],
+    ]
+    dse := s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]
+    due := u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]
+    dfe := f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2]
+    view: [f32; 16] = [
+        s[0], u[0], -f[0], f32(0.0),
+        s[1], u[1], -f[1], f32(0.0),
+        s[2], u[2], -f[2], f32(0.0),
+        -dse, -due, dfe, f32(1.0),
+    ]
+    vp := mul_mat4_ref(proj, view)
+    r0 := [vp[0], vp[4], vp[8], vp[12]]
+    r1 := [vp[1], vp[5], vp[9], vp[13]]
+    r2: [f32; 4] = [vp[2], vp[6], vp[10], vp[14]]
+    r3 := [vp[3], vp[7], vp[11], vp[15]]
+    [
+        norm_plane([r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]]),
+        norm_plane([r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]]),
+        norm_plane([r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]]),
+        norm_plane([r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]]),
+        norm_plane(r2),
+        norm_plane([r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]]),
+    ]
+}
+
+fn norm_plane(p: [f32; 4]) -> [f32; 4] {
+    l := (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+    [p[0] / l, p[1] / l, p[2] / l, p[3] / l]
+}
+
+pub fn calibrate_reps(single_ns: i64) -> usize {
+    s := if single_ns > i64(0) { f64(single_ns) } else { 1.0 }
+    mut reps := usize(i64(TARGET_SAMPLE_NS / s) + i64(1))
+    if reps < usize(1) { reps = usize(1) }
+    if reps > usize(100000) { reps = usize(100000) }
+    reps
+}
+
+pub fn emit_entry(
+    name: &str,
+    n: usize,
+    inner_reps: usize,
+    ws: usize,
+    samples: &[f64; 15],
+    checksum: f64,
+    abs_sum: f64,
+    is_last: bool,
+) {
+    mut sorted := *samples
+    // Insertion sort over 15 elements
+    mut i := usize(1)
+    while i < usize(15) {
+        key := sorted[i]
+        mut j := i
+        while j > usize(0) && sorted[j - usize(1)] > key {
+            sorted[j] = sorted[j - usize(1)]
+            j = j - usize(1)
+        }
+        sorted[j] = key
+        i = i + usize(1)
+    }
+    med := sorted[7]
+    mn := sorted[0]
+    p95 := sorted[13]
+    comma := if is_last { "" } else { "," }
+    print(f"        \"{name}\": {{\n")
+    print(f"          \"n\": {n},\n")
+    print(f"          \"inner_reps\": {inner_reps},\n")
+    print(f"          \"working_set_bytes\": {ws},\n")
+    print(f"          \"median_ns_per_op\": {med:.6f},\n")
+    print(f"          \"min_ns_per_op\": {mn:.6f},\n")
+    print(f"          \"p95_ns_per_op\": {p95:.6f},\n")
+    print(f"          \"checksum\": {checksum},\n")
+    print(f"          \"abs_sum\": {abs_sum},\n")
+    print(f"          \"samples_ns_per_op\": [")
+    mut si := usize(0)
+    while si < usize(15) {
+        if si > usize(0) { print(", ") }
+        print(f"{samples[si]:.6f}")
+        si = si + usize(1)
+    }
+    print(f"]\n        }}{comma}\n")
+}

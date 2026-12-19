@@ -1,0 +1,5 @@
+name = "prick"
+version = "0.1.0"
+dunder = "2.8"
+root = "src/lib.ddr"
+test_root = "tests/suite.ddr"

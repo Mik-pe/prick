@@ -1,0 +1,1523 @@
+capability unsafe
+
+import std.math as math
+import std.simd.{ F32x4, I32x4 }
+import ..src.geom.{
+    Aabb,
+    Frustum,
+    FrustumSoA,
+    Plane,
+    Ray,
+    Sphere,
+    aabb_minmax_vec3_transform_batch,
+    aabb_transform_batch,
+    frustum_cull_spheres,
+    frustum_cull_spheres_soa,
+    skinning_pipeline,
+}
+import ..src.mat.{
+    Affine3A,
+    Mat2,
+    Mat3,
+    Mat3A,
+    Mat4,
+    Trs,
+    mat4_from_trs_batch,
+    mat4_from_trs_struct_batch,
+    mat4_inverse_affine_batch,
+    mat4_inverse_general_batch,
+    mat4_inverse_rigid_batch,
+    mat4_mul_batch,
+    mat4_mul_chain,
+    mat4_mul_chain_table,
+    mat4_mul_vec4_batch,
+    mat4_mul_vec4_uniform_batch,
+    mat4_perspective_look_at_batch,
+    mat4_transform_point3_batch,
+    mat4_transform_point3a_uniform_batch,
+    mat4_transpose_batch,
+}
+import ..src.quat.{
+    DualQuat,
+    Quat,
+    quat_mul_batch,
+    quat_mul_chain,
+    quat_mul_chain_table,
+    quat_normalize_batch,
+    quat_rotate_vec3_batch,
+    quat_slerp_batch,
+    quat_to_mat4_batch,
+}
+import ..src.soa.{
+    Quatx4,
+    Sphere4,
+    Vec3x4,
+    Vec4x4,
+    quatx4_mul_batch,
+    quatx4_slerp_batch,
+    vec3x4_cross_batch,
+    vec3x4_dot_batch,
+    vec3x4_normalize_batch,
+}
+import ..src.vec.{
+    Vec2,
+    Vec3,
+    Vec3A,
+    Vec4,
+    vec2,
+    vec3,
+    vec3_cross_batch,
+    vec3_cross_slice,
+    vec3_dot_batch,
+    vec3_dot_slice,
+    vec3_normalize_batch,
+    vec3_normalize_slice,
+    vec3a,
+    vec3a_cross_batch,
+    vec3a_dot_batch,
+    vec3a_normalize_batch,
+    vec4,
+    vec4_dot_batch,
+    vec4_dot_slice,
+    vec4_fma_batch,
+    vec4_fma_slice,
+}
+
+// ---- Deterministic PRNG & numerical helpers ----
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self { state: if seed == u64(0) { u64(0x9e3779b97f4a7c15) } else { seed } }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        mut x := self.state
+        x = x.bit_xor(x.shl(13))
+        x = x.bit_xor(x.shr(7))
+        x = x.bit_xor(x.shl(17))
+        self.state = x
+        x
+    }
+
+    // Uniform in [0, 1)
+    fn next_f32(&mut self) -> f32 {
+        bits := self.next_u64().shr(40)
+        f32(bits) / f32(16777216.0)
+    }
+
+    // Uniform in [lo, hi)
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+
+    fn next_vec3(&mut self, lo: f32, hi: f32) -> Vec3 {
+        x := self.range(lo, hi)
+        y := self.range(lo, hi)
+        z := self.range(lo, hi)
+        Vec3::new(x, y, z)
+    }
+
+    fn next_vec4(&mut self, lo: f32, hi: f32) -> Vec4 {
+        x := self.range(lo, hi)
+        y := self.range(lo, hi)
+        z := self.range(lo, hi)
+        w := self.range(lo, hi)
+        Vec4::new(x, y, z, w)
+    }
+
+    fn next_unit_quat(&mut self) -> Quat {
+        // Uniform-ish unit quaternion via normalized random axis & angle
+        axis := self.next_vec3(f32(-1.0), f32(1.0)).normalize_or_zero()
+        a := if axis.length_sq() > f32(0.0) { axis } else { Vec3::unit_y() }
+        ang := self.range(f32(-3.14159265), f32(3.14159265))
+        Quat::from_axis_angle(a, ang).normalize()
+    }
+
+    fn next_general_mat4(&mut self) -> Mat4 {
+        mut m: [f32; 16] = [f32(0.0); 16]
+        for i in 0..16 {
+            m[i] = self.range(f32(-3.0), f32(3.0))
+        }
+        // Keep diagonal mildly dominant so random matrices stay well-conditioned
+        m[0] = m[0] + (if m[0] >= f32(0.0) { f32(4.0) } else { f32(-4.0) })
+        m[5] = m[5] + (if m[5] >= f32(0.0) { f32(4.0) } else { f32(-4.0) })
+        m[10] = m[10] + (if m[10] >= f32(0.0) { f32(4.0) } else { f32(-4.0) })
+        m[15] = m[15] + (if m[15] >= f32(0.0) { f32(4.0) } else { f32(-4.0) })
+        Mat4::from_cols_array(m)
+    }
+
+    fn next_affine_mat4(&mut self) -> Mat4 {
+        q := self.next_unit_quat()
+        sx := self.range(f32(0.5), f32(3.0)) * (if self.next_f32() < f32(0.5) { f32(-1.0) } else { f32(1.0) })
+        sy := self.range(f32(0.5), f32(3.0))
+        sz := self.range(f32(0.5), f32(3.0))
+        t := self.next_vec3(f32(-20.0), f32(20.0))
+        mut m := Mat4::from_scale_rotation_translation(Vec3::new(sx, sy, sz), q, t).to_cols_array()
+        // Inject mild shear so tests go beyond pure TRS
+        m[4] = m[4] + self.range(f32(-0.5), f32(0.5))
+        m[8] = m[8] + self.range(f32(-0.5), f32(0.5))
+        m[9] = m[9] + self.range(f32(-0.5), f32(0.5))
+        Mat4::from_cols_array(m)
+    }
+}
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn vec2_eq(a: Vec2, b: Vec2, eps: f32) -> bool {
+    a.approx_eq(b, eps)
+}
+
+fn vec3_eq(a: Vec3, b: Vec3, eps: f32) -> bool {
+    a.approx_eq(b, eps)
+}
+
+fn vec3a_eq(a: Vec3A, b: Vec3A, eps: f32) -> bool {
+    a.approx_eq(b, eps)
+}
+
+fn vec4_eq(a: Vec4, b: Vec4, eps: f32) -> bool {
+    a.approx_eq(b, eps)
+}
+
+fn mat4_max_err(a: &Mat4, b: &Mat4) -> f32 {
+    aa := a.to_cols_array()
+    bb := b.to_cols_array()
+    mut mx := f32(0.0)
+    for i in 0..16 {
+        d := (aa[i] - bb[i]).abs()
+        if d > mx { mx = d }
+    }
+    mx
+}
+
+fn mat4_eq(a: &Mat4, b: &Mat4, eps: f32) -> bool {
+    mat4_max_err(a, b) <= eps
+}
+
+fn quat_max_err_exact(a: Quat, b: Quat) -> f32 {
+    aa := a.to_array()
+    bb := b.to_array()
+    mut mx := f32(0.0)
+    for i in 0..4 {
+        d := (aa[i] - bb[i]).abs()
+        if d > mx { mx = d }
+    }
+    mx
+}
+
+fn quat_max_err_cover(a: Quat, b: Quat) -> f32 {
+    ep := quat_max_err_exact(a, b)
+    em := quat_max_err_exact(a, b.neg())
+    if ep < em { ep } else { em }
+}
+
+// High-precision f64 reference shortest-arc slerp using atan2(sqrt(1 - d^2), d).
+fn quat_slerp_ref(a: Quat, b: Quat, t: f32) -> Quat {
+    aa := a.to_array()
+    bb := b.to_array()
+    ax := f64(aa[0]); ay := f64(aa[1]); az := f64(aa[2]); aw := f64(aa[3])
+    mut bx := f64(bb[0]); mut by := f64(bb[1]); mut bz := f64(bb[2]); mut bw := f64(bb[3])
+    mut d := ax * bx + ay * by + az * bz + aw * bw
+    if d < 0.0 {
+        d = -d
+        bx = -bx; by = -by; bz = -bz; bw = -bw
+    }
+    if d > 1.0 { d = 1.0 }
+    tf := f64(t)
+    if d > 0.999999 {
+        rx := ax + tf * (bx - ax)
+        ry := ay + tf * (by - ay)
+        rz := az + tf * (bz - az)
+        rw := aw + tf * (bw - aw)
+        inv := 1.0 / (rx * rx + ry * ry + rz * rz + rw * rw).sqrt()
+        return Quat::new(f32(rx * inv), f32(ry * inv), f32(rz * inv), f32(rw * inv))
+    }
+    sin_theta := (1.0 - d * d).sqrt()
+    theta := math.atan2(sin_theta, d)
+    inv_sin := 1.0 / sin_theta
+    w0 := math.sin((1.0 - tf) * theta) * inv_sin
+    w1 := math.sin(tf * theta) * inv_sin
+    Quat::new(
+        f32(w0 * ax + w1 * bx),
+        f32(w0 * ay + w1 * by),
+        f32(w0 * az + w1 * bz),
+        f32(w0 * aw + w1 * bw),
+    )
+}
+
+// Brute-force 8-corner AABB transform reference.
+fn aabb_transform_ref(b: &Aabb, m: &Mat4) -> Aabb {
+    mn := b.center().sub(b.half_extents())
+    mx := b.center().add(b.half_extents())
+    mut rmin := Vec3::splat(f32(1.0e30))
+    mut rmax := Vec3::splat(f32(-1.0e30))
+    for cx in 0..2 {
+        x := if cx == 0 { mn.x() } else { mx.x() }
+        for cy in 0..2 {
+            y := if cy == 0 { mn.y() } else { mx.y() }
+            for cz in 0..2 {
+                z := if cz == 0 { mn.z() } else { mx.z() }
+                tp := m.transform_point3(Vec3::new(x, y, z))
+                rmin = rmin.min(tp)
+                rmax = rmax.max(tp)
+            }
+        }
+    }
+    Aabb::from_vec3(rmin, rmax)
+}
+
+// ---- 1. Vec2, Vec3, Vec3A, Vec4 ----
+
+@test fn vec2_arithmetic_and_ops() {
+    a := vec2(f32(3.0), f32(4.0))
+    b := Vec2::from_array([f32(-1.0), f32(2.0)])
+    assert(vec2_eq(Vec2::zero(), vec2(f32(0.0), f32(0.0)), f32(0.0)))
+    assert(vec2_eq(Vec2::one(), vec2(f32(1.0), f32(1.0)), f32(0.0)))
+    assert(vec2_eq(Vec2::splat(f32(5.0)), vec2(f32(5.0), f32(5.0)), f32(0.0)))
+    assert(vec2_eq(Vec2::unit_x(), vec2(f32(1.0), f32(0.0)), f32(0.0)))
+    assert(vec2_eq(Vec2::unit_y(), vec2(f32(0.0), f32(1.0)), f32(0.0)))
+    arr := a.to_array()
+    assert(arr[0] == f32(3.0) && arr[1] == f32(4.0))
+
+    assert(vec2_eq(a.add(b), vec2(f32(2.0), f32(6.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.sub(b), vec2(f32(4.0), f32(2.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.mul(b), vec2(f32(-3.0), f32(8.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.div(b), vec2(f32(-3.0), f32(2.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.mul_add(b, vec2(f32(1.0), f32(-2.0))), vec2(f32(-2.0), f32(6.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.scale(f32(2.0)), vec2(f32(6.0), f32(8.0)), f32(1.0e-6)))
+    assert(vec2_eq(b.neg(), vec2(f32(1.0), f32(-2.0)), f32(1.0e-6)))
+    assert(vec2_eq(b.abs(), vec2(f32(1.0), f32(2.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.min(b), vec2(f32(-1.0), f32(2.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.max(b), vec2(f32(3.0), f32(4.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.clamp(vec2(f32(0.0), f32(5.0)), vec2(f32(2.0), f32(6.0))), vec2(f32(2.0), f32(5.0)), f32(1.0e-6)))
+
+    assert(approx(a.dot(b), f32(5.0), f32(1.0e-6)))
+    assert(vec2_eq(a.perp(), vec2(f32(-4.0), f32(3.0)), f32(0.0)))
+    assert(approx(a.perp().dot(a), f32(0.0), f32(1.0e-6)))
+    assert(approx(a.perp_dot(b), f32(10.0), f32(1.0e-6)))
+    assert(approx(a.length_sq(), f32(25.0), f32(1.0e-6)))
+    assert(approx(a.length(), f32(5.0), f32(1.0e-6)))
+    assert(approx(a.distance_sq(b), f32(20.0), f32(1.0e-6)))
+    assert(approx(a.distance(b), f32(20.0).sqrt(), f32(1.0e-6)))
+
+    assert(vec2_eq(a.normalize(), vec2(f32(0.6), f32(0.8)), f32(1.0e-6)))
+    assert(vec2_eq(a.normalize_or_zero(), vec2(f32(0.6), f32(0.8)), f32(1.0e-6)))
+    assert(vec2_eq(Vec2::zero().normalize_or_zero(), Vec2::zero(), f32(0.0)))
+
+    assert(vec2_eq(a.lerp(b, f32(0.25)), vec2(f32(2.0), f32(3.5)), f32(1.0e-6)))
+    assert(vec2_eq(vec2(f32(1.0), f32(-1.0)).reflect(Vec2::unit_y()), vec2(f32(1.0), f32(1.0)), f32(1.0e-6)))
+    assert(vec2_eq(vec2(f32(3.0), f32(4.0)).project(vec2(f32(2.0), f32(0.0))), vec2(f32(3.0), f32(0.0)), f32(1.0e-6)))
+    assert(vec2_eq(a.project(Vec2::zero()), Vec2::zero(), f32(0.0)))
+    assert(vec3_eq(a.extend(f32(7.0)), vec3(f32(3.0), f32(4.0), f32(7.0)), f32(0.0)))
+}
+
+@test fn vec3_and_vec3a_ops_and_conversions() {
+    a := vec3(f32(1.0), f32(2.0), f32(3.0))
+    b := Vec3::from_array([f32(4.0), f32(-5.0), f32(6.0)])
+    assert(vec3_eq(Vec3::zero(), vec3(f32(0.0), f32(0.0), f32(0.0)), f32(0.0)))
+    assert(vec3_eq(Vec3::one(), vec3(f32(1.0), f32(1.0), f32(1.0)), f32(0.0)))
+    assert(vec3_eq(Vec3::splat(f32(2.5)), vec3(f32(2.5), f32(2.5), f32(2.5)), f32(0.0)))
+    aa := a.to_array()
+    assert(aa[0] == f32(1.0) && aa[1] == f32(2.0) && aa[2] == f32(3.0))
+
+    assert(vec3_eq(a.add(b), vec3(f32(5.0), f32(-3.0), f32(9.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.sub(b), vec3(f32(-3.0), f32(7.0), f32(-3.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.mul(b), vec3(f32(4.0), f32(-10.0), f32(18.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.div(b), vec3(f32(0.25), f32(-0.4), f32(0.5)), f32(1.0e-6)))
+    assert(vec3_eq(a.mul_add(b, Vec3::one()), vec3(f32(5.0), f32(-9.0), f32(19.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.scale(f32(-2.0)), vec3(f32(-2.0), f32(-4.0), f32(-6.0)), f32(1.0e-6)))
+    assert(vec3_eq(b.neg(), vec3(f32(-4.0), f32(5.0), f32(-6.0)), f32(1.0e-6)))
+    assert(vec3_eq(b.abs(), vec3(f32(4.0), f32(5.0), f32(6.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.min(b), vec3(f32(1.0), f32(-5.0), f32(3.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.max(b), vec3(f32(4.0), f32(2.0), f32(6.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.clamp(vec3(f32(2.0), f32(0.0), f32(4.0)), vec3(f32(5.0), f32(1.0), f32(6.0))), vec3(f32(2.0), f32(1.0), f32(4.0)), f32(1.0e-6)))
+
+    assert(approx(a.dot(b), f32(12.0), f32(1.0e-6)))
+    assert(vec3_eq(Vec3::unit_x().cross(Vec3::unit_y()), Vec3::unit_z(), f32(0.0)))
+    assert(vec3_eq(Vec3::unit_y().cross(Vec3::unit_z()), Vec3::unit_x(), f32(0.0)))
+    assert(vec3_eq(Vec3::unit_z().cross(Vec3::unit_x()), Vec3::unit_y(), f32(0.0)))
+    c := a.cross(b)
+    assert(vec3_eq(c, b.cross(a).neg(), f32(1.0e-6)))
+    assert(approx(c.dot(a), f32(0.0), f32(1.0e-5)))
+    assert(approx(c.dot(b), f32(0.0), f32(1.0e-5)))
+
+    assert(approx(a.length_sq(), f32(14.0), f32(1.0e-6)))
+    assert(approx(a.length(), f32(14.0).sqrt(), f32(1.0e-6)))
+    assert(approx(a.distance_sq(b), f32(67.0), f32(1.0e-5)))
+    assert(approx(a.distance(b), f32(67.0).sqrt(), f32(1.0e-5)))
+    na := a.normalize()
+    assert(approx(na.length(), f32(1.0), f32(1.0e-6)))
+    assert(vec3_eq(na, a.normalize_or_zero(), f32(1.0e-6)))
+    // 1-NR Lomont rsqrt_nr1 (~1.75e-3 max relative error, not 4.5e-6)
+    assert(vec3_eq(na, a.normalize_fast(), f32(2.0e-3)))
+    assert(vec3_eq(Vec3::zero().normalize_or_zero(), Vec3::zero(), f32(0.0)))
+
+    assert(vec3_eq(a.lerp(b, f32(0.5)), vec3(f32(2.5), f32(-1.5), f32(4.5)), f32(1.0e-6)))
+    assert(vec3_eq(vec3(f32(1.0), f32(-2.0), f32(3.0)).reflect(Vec3::unit_y()), vec3(f32(1.0), f32(2.0), f32(3.0)), f32(1.0e-6)))
+    assert(vec3_eq(vec3(f32(1.0), f32(2.0), f32(3.0)).project(vec3(f32(0.0), f32(4.0), f32(0.0))), vec3(f32(0.0), f32(2.0), f32(0.0)), f32(1.0e-6)))
+    assert(vec3_eq(a.project(Vec3::zero()), Vec3::zero(), f32(0.0)))
+    assert(vec2_eq(a.truncate(), vec2(f32(1.0), f32(2.0)), f32(0.0)))
+    assert(vec4_eq(a.extend(f32(9.0)), vec4(f32(1.0), f32(2.0), f32(3.0), f32(9.0)), f32(0.0)))
+
+    // Vec3A with dirty w lanes must ignore w in 3D ops
+    a3 := Vec3A::from_f32x4(F32x4::new(f32(1.0), f32(2.0), f32(3.0), f32(99.0)))
+    b3 := Vec3A::from_f32x4(F32x4::new(f32(4.0), f32(-5.0), f32(6.0), f32(-77.0)))
+    assert(vec3_eq(a.to_vec3a().to_vec3(), a, f32(0.0)))
+    assert(vec3a_eq(Vec3A::from_vec3(a), vec3a(f32(1.0), f32(2.0), f32(3.0)), f32(0.0)))
+    assert(vec3a_eq(Vec3A::zero(), vec3a(f32(0.0), f32(0.0), f32(0.0)), f32(0.0)))
+    assert(vec3a_eq(Vec3A::one(), vec3a(f32(1.0), f32(1.0), f32(1.0)), f32(0.0)))
+    assert(vec3a_eq(Vec3A::splat(f32(3.0)), vec3a(f32(3.0), f32(3.0), f32(3.0)), f32(0.0)))
+    assert(vec3a_eq(Vec3A::unit_x().cross(Vec3A::unit_y()), Vec3A::unit_z(), f32(0.0)))
+    assert(vec3a_eq(a3.add(b3), a.add(b).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.sub(b3), a.sub(b).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.mul(b3), a.mul(b).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.div(b3), a.div(b).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.mul_add(b3, Vec3A::one()), a.mul_add(b, Vec3::one()).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.scale(f32(2.0)), a.scale(f32(2.0)).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(b3.neg(), b.neg().to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(b3.abs(), b.abs().to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.min(b3), a.min(b).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.max(b3), a.max(b).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.clamp(vec3a(f32(2.0), f32(0.0), f32(4.0)), vec3a(f32(5.0), f32(1.0), f32(6.0))), vec3a(f32(2.0), f32(1.0), f32(4.0)), f32(1.0e-6)))
+    assert(approx(a3.dot(b3), a.dot(b), f32(1.0e-6)))
+    assert(approx(a3.length_sq(), a.length_sq(), f32(1.0e-6)))
+    assert(approx(a3.length(), a.length(), f32(1.0e-6)))
+    assert(approx(a3.distance_sq(b3), a.distance_sq(b), f32(1.0e-5)))
+    assert(approx(a3.distance(b3), a.distance(b), f32(1.0e-5)))
+    assert(vec3a_eq(a3.cross(b3), c.to_vec3a(), f32(1.0e-6)))
+    assert(a3.cross(b3).to_f32x4().get(usize(3)) == f32(0.0))
+    assert(vec3a_eq(a3.normalize(), na.to_vec3a(), f32(1.0e-6)))
+    assert(a3.normalize().to_f32x4().get(usize(3)) == f32(0.0))
+    assert(vec3a_eq(a3.normalize_or_zero(), na.to_vec3a(), f32(1.0e-6)))
+    // 1-NR Lomont rsqrt_nr1 (~1.75e-3 max relative error)
+    assert(vec3a_eq(a3.normalize_fast(), na.to_vec3a(), f32(2.0e-3)))
+    assert(vec3a_eq(Vec3A::from_f32x4(F32x4::new(f32(0.0), f32(0.0), f32(0.0), f32(42.0))).normalize_or_zero(), Vec3A::zero(), f32(0.0)))
+    assert(vec3a_eq(a3.lerp(b3, f32(0.5)), a.lerp(b, f32(0.5)).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.reflect(Vec3A::unit_y()), a.reflect(Vec3::unit_y()).to_vec3a(), f32(1.0e-6)))
+    assert(vec3a_eq(a3.project(vec3a(f32(0.0), f32(4.0), f32(0.0))), vec3a(f32(0.0), f32(2.0), f32(0.0)), f32(1.0e-6)))
+    assert(vec3a_eq(a3.project(Vec3A::zero()), Vec3A::zero(), f32(0.0)))
+    assert(vec4_eq(a3.extend(f32(5.0)), vec4(f32(1.0), f32(2.0), f32(3.0), f32(5.0)), f32(0.0)))
+}
+
+@test fn vec4_ops_and_conversions() {
+    a := vec4(f32(1.0), f32(2.0), f32(3.0), f32(4.0))
+    b := Vec4::from_array([f32(2.0), f32(-4.0), f32(6.0), f32(-8.0)])
+    assert(vec4_eq(Vec4::zero(), vec4(f32(0.0), f32(0.0), f32(0.0), f32(0.0)), f32(0.0)))
+    assert(vec4_eq(Vec4::one(), vec4(f32(1.0), f32(1.0), f32(1.0), f32(1.0)), f32(0.0)))
+    assert(vec4_eq(Vec4::splat(f32(2.0)), vec4(f32(2.0), f32(2.0), f32(2.0), f32(2.0)), f32(0.0)))
+    assert(a.x() == f32(1.0) && a.y() == f32(2.0) && a.z() == f32(3.0) && a.w() == f32(4.0))
+    assert(Vec4::unit_x().x() == f32(1.0) && Vec4::unit_y().y() == f32(1.0) && Vec4::unit_z().z() == f32(1.0) && Vec4::unit_w().w() == f32(1.0))
+    arr := b.to_array()
+    assert(arr[0] == f32(2.0) && arr[1] == f32(-4.0) && arr[2] == f32(6.0) && arr[3] == f32(-8.0))
+
+    assert(vec4_eq(a.add(b), vec4(f32(3.0), f32(-2.0), f32(9.0), f32(-4.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.sub(b), vec4(f32(-1.0), f32(6.0), f32(-3.0), f32(12.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.mul(b), vec4(f32(2.0), f32(-8.0), f32(18.0), f32(-32.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.div(b), vec4(f32(0.5), f32(-0.5), f32(0.5), f32(-0.5)), f32(1.0e-6)))
+    assert(vec4_eq(a.mul_add(b, Vec4::one()), vec4(f32(3.0), f32(-7.0), f32(19.0), f32(-31.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.scale(f32(0.5)), vec4(f32(0.5), f32(1.0), f32(1.5), f32(2.0)), f32(1.0e-6)))
+    assert(vec4_eq(b.neg(), vec4(f32(-2.0), f32(4.0), f32(-6.0), f32(8.0)), f32(1.0e-6)))
+    assert(vec4_eq(b.abs(), vec4(f32(2.0), f32(4.0), f32(6.0), f32(8.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.min(b), vec4(f32(1.0), f32(-4.0), f32(3.0), f32(-8.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.max(b), vec4(f32(2.0), f32(2.0), f32(6.0), f32(4.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.clamp(Vec4::splat(f32(2.0)), Vec4::splat(f32(3.0))), vec4(f32(2.0), f32(2.0), f32(3.0), f32(3.0)), f32(1.0e-6)))
+
+    assert(approx(a.dot(b), f32(-20.0), f32(1.0e-6)))
+    assert(approx(a.dot3(b), f32(12.0), f32(1.0e-6)))
+    assert(approx(a.length_sq(), f32(30.0), f32(1.0e-6)))
+    assert(approx(a.length(), f32(30.0).sqrt(), f32(1.0e-6)))
+    assert(approx(a.distance_sq(b), f32(190.0), f32(1.0e-5)))
+    assert(approx(a.distance(b), f32(190.0).sqrt(), f32(1.0e-5)))
+
+    na := a.normalize()
+    assert(approx(na.length(), f32(1.0), f32(1.0e-6)))
+    assert(vec4_eq(na, a.normalize_or_zero(), f32(1.0e-6)))
+    // 1-NR Lomont rsqrt_nr1 (~1.75e-3 max relative error)
+    assert(vec4_eq(na, a.normalize_fast(), f32(2.0e-3)))
+    assert(vec4_eq(Vec4::zero().normalize_or_zero(), Vec4::zero(), f32(0.0)))
+    assert(vec4_eq(a.lerp(b, f32(0.25)), vec4(f32(1.25), f32(0.5), f32(3.75), f32(1.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.reflect(Vec4::unit_w()), vec4(f32(1.0), f32(2.0), f32(3.0), f32(-4.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.project(vec4(f32(0.0), f32(0.0), f32(2.0), f32(0.0))), vec4(f32(0.0), f32(0.0), f32(3.0), f32(0.0)), f32(1.0e-6)))
+    assert(vec4_eq(a.project(Vec4::zero()), Vec4::zero(), f32(0.0)))
+    assert(vec3_eq(a.truncate(), vec3(f32(1.0), f32(2.0), f32(3.0)), f32(0.0)))
+    assert(a.truncate_a().to_f32x4().get(usize(3)) == f32(0.0))
+    assert(vec3a_eq(a.truncate_a(), vec3a(f32(1.0), f32(2.0), f32(3.0)), f32(0.0)))
+}
+
+@test fn vec_slices_and_batches() {
+    mut rng := Rng::new(u64(0x1111_2222_3333_4444))
+    for n in [0, 1, 3, 4, 5, 17, 64] {
+        mut a3: []Vec3 = []
+        mut b3: []Vec3 = []
+        mut out_dot3: []f32 = []
+        mut out_cross3: []Vec3 = []
+        mut out_norm3: []Vec3 = []
+        mut a3a: []Vec3A = []
+        mut b3a: []Vec3A = []
+        mut out_dot3a: []f32 = []
+        mut out_cross3a: []Vec3A = []
+        mut out_norm3a: []Vec3A = []
+        mut a4: []Vec4 = []
+        mut b4: []Vec4 = []
+        mut c4: []Vec4 = []
+        mut out_dot4: []f32 = []
+        mut out_fma4: []Vec4 = []
+
+        for i in 0..n {
+            // Mix in zero vectors at i == 0 and every 7th element
+            v := if i % 7 == 0 { Vec3::zero() } else { rng.next_vec3(f32(-5.0), f32(5.0)) }
+            w := rng.next_vec3(f32(-5.0), f32(5.0))
+            a3.push(v)
+            b3.push(w)
+            out_dot3.push(f32(-999.0))
+            out_cross3.push(Vec3::splat(f32(-999.0)))
+            out_norm3.push(Vec3::splat(f32(-999.0)))
+
+            // Dirty w lane in Vec3A inputs
+            va := Vec3A::from_f32x4(v.extend(rng.range(f32(-100.0), f32(100.0))).to_f32x4())
+            vb := Vec3A::from_f32x4(w.extend(rng.range(f32(-100.0), f32(100.0))).to_f32x4())
+            a3a.push(va)
+            b3a.push(vb)
+            out_dot3a.push(f32(-999.0))
+            out_cross3a.push(Vec3A::splat(f32(-999.0)))
+            out_norm3a.push(Vec3A::splat(f32(-999.0)))
+
+            a4.push(rng.next_vec4(f32(-5.0), f32(5.0)))
+            b4.push(rng.next_vec4(f32(-5.0), f32(5.0)))
+            c4.push(rng.next_vec4(f32(-5.0), f32(5.0)))
+            out_dot4.push(f32(-999.0))
+            out_fma4.push(Vec4::splat(f32(-999.0)))
+        }
+
+        // Safe *_slice wrappers
+        vec3_dot_slice(&mut out_dot3, &a3, &b3)
+        vec3_cross_slice(&mut out_cross3, &a3, &b3)
+        vec3_normalize_slice(&mut out_norm3, &a3)
+        vec4_dot_slice(&mut out_dot4, &a4, &b4)
+        vec4_fma_slice(&mut out_fma4, &a4, &b4, &c4)
+
+        for i in 0..n {
+            assert(approx(out_dot3[i], a3[i].dot(b3[i]), f32(1.0e-5)))
+            assert(vec3_eq(out_cross3[i], a3[i].cross(b3[i]), f32(1.0e-5)))
+            assert(vec3_eq(out_norm3[i], a3[i].normalize_or_zero(), f32(1.0e-5)))
+            assert(approx(out_dot4[i], a4[i].dot(b4[i]), f32(1.0e-5)))
+            assert(vec4_eq(out_fma4[i], a4[i].mul_add(b4[i], c4[i]), f32(1.0e-5)))
+        }
+
+        // Unsafe *_batch kernels (incl. Vec3A)
+        unsafe {
+            vec3_dot_batch(out_dot3.as_mut_ptr(), a3.as_ptr(), b3.as_ptr(), usize(n))
+            vec3_cross_batch(out_cross3.as_mut_ptr(), a3.as_ptr(), b3.as_ptr(), usize(n))
+            vec3_normalize_batch(out_norm3.as_mut_ptr(), a3.as_ptr(), usize(n))
+            vec3a_dot_batch(out_dot3a.as_mut_ptr(), a3a.as_ptr(), b3a.as_ptr(), usize(n))
+            vec3a_cross_batch(out_cross3a.as_mut_ptr(), a3a.as_ptr(), b3a.as_ptr(), usize(n))
+            vec3a_normalize_batch(out_norm3a.as_mut_ptr(), a3a.as_ptr(), usize(n))
+            vec4_dot_batch(out_dot4.as_mut_ptr(), a4.as_ptr(), b4.as_ptr(), usize(n))
+            vec4_fma_batch(out_fma4.as_mut_ptr(), a4.as_ptr(), b4.as_ptr(), c4.as_ptr(), usize(n))
+        }
+
+        for i in 0..n {
+            assert(approx(out_dot3[i], a3[i].dot(b3[i]), f32(1.0e-5)))
+            assert(vec3_eq(out_cross3[i], a3[i].cross(b3[i]), f32(1.0e-5)))
+            assert(vec3_eq(out_norm3[i], a3[i].normalize_or_zero(), f32(1.0e-5)))
+            assert(approx(out_dot3a[i], a3a[i].dot(b3a[i]), f32(1.0e-5)))
+            assert(vec3a_eq(out_cross3a[i], a3a[i].cross(b3a[i]), f32(1.0e-5)))
+            assert(out_cross3a[i].to_f32x4().get(usize(3)) == f32(0.0))
+            assert(vec3a_eq(out_norm3a[i], a3a[i].normalize_or_zero(), f32(1.0e-5)))
+            assert(out_norm3a[i].to_f32x4().get(usize(3)) == f32(0.0))
+            assert(approx(out_dot4[i], a4[i].dot(b4[i]), f32(1.0e-5)))
+            assert(vec4_eq(out_fma4[i], a4[i].mul_add(b4[i], c4[i]), f32(1.0e-5)))
+        }
+    }
+
+    // Mismatched slice lengths use min length and leave tail untouched
+    mut out_short: []f32 = [f32(-1.0), f32(-2.0)]
+    sa := [vec3(f32(1.0), f32(2.0), f32(3.0)), vec3(f32(4.0), f32(5.0), f32(6.0)), vec3(f32(7.0), f32(8.0), f32(9.0))]
+    sb := [vec3(f32(1.0), f32(0.0), f32(0.0))]
+    vec3_dot_slice(&mut out_short, &sa, &sb)
+    assert(approx(out_short[0], f32(1.0), f32(1.0e-6)))
+    assert(out_short[1] == f32(-2.0))
+}
+
+// ---- 2. SoA4 types & batch kernels ----
+
+@test fn soa4_types_and_batches() {
+    mut rng := Rng::new(u64(0x2222_3333_4444_5555))
+
+    // Vec3x4 AoS <-> SoA4 & methods
+    va := [
+        vec3(f32(1.0), f32(2.0), f32(3.0)),
+        Vec3::zero(),
+        vec3(f32(-3.0), f32(4.0), f32(0.0)),
+        vec3(f32(2.0), f32(-1.0), f32(5.0)),
+    ]
+    vb := [
+        vec3(f32(-2.0), f32(3.0), f32(1.0)),
+        vec3(f32(1.0), f32(1.0), f32(1.0)),
+        vec3(f32(0.0), f32(1.0), f32(0.0)),
+        vec3(f32(4.0), f32(2.0), f32(-1.0)),
+    ]
+    xa := Vec3x4::from_vec3s(va[0], va[1], va[2], va[3])
+    xb := Vec3x4::from_vec3s(vb[0], vb[1], vb[2], vb[3])
+    mut tmp3: []Vec3 = [Vec3::zero(), Vec3::zero(), Vec3::zero(), Vec3::zero()]
+    unsafe {
+        xa_loaded := Vec3x4::load_unaligned_aos(va.as_ptr())
+        xa_loaded.store_unaligned_aos(tmp3.as_mut_ptr())
+    }
+    for k in 0..4 { assert(vec3_eq(tmp3[k], va[k], f32(0.0))) }
+    assert(xa.dot(xb).get(usize(0)) == va[0].dot(vb[0]))
+    assert(xa.dot(xb).get(usize(3)) == va[3].dot(vb[3]))
+    tv := F32x4::new(f32(0.0), f32(0.25), f32(0.5), f32(1.0))
+    unsafe {
+        xa.cross(xb).store_unaligned_aos(tmp3.as_mut_ptr())
+        for k in 0..4 { assert(vec3_eq(tmp3[k], va[k].cross(vb[k]), f32(1.0e-5))) }
+        xa.normalize_or_zero().store_unaligned_aos(tmp3.as_mut_ptr())
+        for k in 0..4 { assert(vec3_eq(tmp3[k], va[k].normalize_or_zero(), f32(1.0e-5))) }
+        xa.lerp(xb, tv).store_unaligned_aos(tmp3.as_mut_ptr())
+        for k in 0..4 { assert(vec3_eq(tmp3[k], va[k].lerp(vb[k], tv.get(usize(k))), f32(1.0e-5))) }
+        xa.add(xb).sub(Vec3x4::splat(vec3(f32(1.0), f32(-1.0), f32(2.0)))).store_unaligned_aos(tmp3.as_mut_ptr())
+        for k in 0..4 {
+            assert(vec3_eq(tmp3[k], va[k].add(vb[k]).sub(vec3(f32(1.0), f32(-1.0), f32(2.0))), f32(1.0e-5)))
+        }
+        xa.reflect(Vec3x4::splat(Vec3::unit_y())).store_unaligned_aos(tmp3.as_mut_ptr())
+        for k in 0..4 { assert(vec3_eq(tmp3[k], va[k].reflect(Vec3::unit_y()), f32(1.0e-5))) }
+    }
+    assert(approx(xa.length().get(usize(2)), f32(5.0), f32(1.0e-6)))
+    assert(approx(xa.distance(xb).get(usize(0)), va[0].distance(vb[0]), f32(1.0e-5)))
+
+    // Vec4x4 AoS <-> SoA4 & methods
+    v4a := [
+        vec4(f32(1.0), f32(2.0), f32(3.0), f32(4.0)),
+        Vec4::zero(),
+        vec4(f32(-1.0), f32(0.0), f32(2.0), f32(-2.0)),
+        vec4(f32(3.0), f32(4.0), f32(0.0), f32(0.0)),
+    ]
+    v4b := [
+        vec4(f32(2.0), f32(-1.0), f32(0.5), f32(1.0)),
+        vec4(f32(1.0), f32(2.0), f32(3.0), f32(4.0)),
+        vec4(f32(4.0), f32(3.0), f32(2.0), f32(1.0)),
+        vec4(f32(-1.0), f32(1.0), f32(-1.0), f32(1.0)),
+    ]
+    x4a := Vec4x4::from_vec4s(v4a[0], v4a[1], v4a[2], v4a[3])
+    x4b := Vec4x4::from_vec4s(v4b[0], v4b[1], v4b[2], v4b[3])
+    mut tmp4: []Vec4 = [Vec4::zero(), Vec4::zero(), Vec4::zero(), Vec4::zero()]
+    unsafe {
+        x4l := Vec4x4::load_unaligned_aos(v4a.as_ptr())
+        x4l.store_unaligned_aos(tmp4.as_mut_ptr())
+        for k in 0..4 { assert(vec4_eq(tmp4[k], v4a[k], f32(0.0))) }
+        x4a.normalize_or_zero().store_unaligned_aos(tmp4.as_mut_ptr())
+        for k in 0..4 { assert(vec4_eq(tmp4[k], v4a[k].normalize_or_zero(), f32(1.0e-5))) }
+        x4a.lerp(x4b, tv).store_unaligned_aos(tmp4.as_mut_ptr())
+        for k in 0..4 { assert(vec4_eq(tmp4[k], v4a[k].lerp(v4b[k], tv.get(usize(k))), f32(1.0e-5))) }
+    }
+    for k in 0..4 {
+        assert(approx(x4a.dot(x4b).get(usize(k)), v4a[k].dot(v4b[k]), f32(1.0e-5)))
+        assert(approx(x4a.length().get(usize(k)), v4a[k].length(), f32(1.0e-5)))
+        assert(approx(x4a.distance(x4b).get(usize(k)), v4a[k].distance(v4b[k]), f32(1.0e-5)))
+    }
+
+    // Quatx4 methods (incl. mixed normal, antipodal, near-identical, identical lanes & zero norm)
+    q0_arr := [
+        Quat::from_axis_angle(vec3(f32(0.0), f32(1.0), f32(0.0)), f32(0.4)).normalize(),
+        Quat::from_axis_angle(vec3(f32(1.0), f32(2.0), f32(3.0)), f32(1.1)).normalize(),
+        Quat::from_axis_angle(vec3(f32(0.0), f32(0.0), f32(1.0)), f32(0.5)).normalize(),
+        Quat::identity(),
+    ]
+    q1_arr := [
+        Quat::from_axis_angle(vec3(f32(1.0), f32(0.0), f32(0.5)), f32(1.7)).normalize(),
+        Quat::from_axis_angle(vec3(f32(1.0), f32(2.0), f32(3.0)), f32(2.0)).normalize().neg(), // antipodal
+        Quat::from_axis_angle(vec3(f32(0.0), f32(0.0), f32(1.0)), f32(0.51)).normalize(), // near-identical
+        Quat::identity(), // exact identical
+    ]
+    mut q0_raw: []F32x4 = []
+    mut q1_raw: []F32x4 = []
+    for k in 0..4 {
+        q0_raw.push(q0_arr[k].to_f32x4())
+        q1_raw.push(q1_arr[k].to_f32x4())
+    }
+    mut qout_raw: []F32x4 = [F32x4::zero(), F32x4::zero(), F32x4::zero(), F32x4::zero()]
+    qt := F32x4::new(f32(0.35), f32(0.6), f32(0.5), f32(0.42))
+    unsafe {
+        qx0 := Quatx4::load_unaligned_aos(q0_raw.as_ptr())
+        qx1 := Quatx4::load_unaligned_aos(q1_raw.as_ptr())
+        qx0.mul(qx1).store_unaligned_aos(qout_raw.as_mut_ptr())
+        for k in 0..4 {
+            assert(quat_max_err_exact(Quat::from_f32x4(qout_raw[k]), q0_arr[k].mul(q1_arr[k])) < f32(1.0e-6))
+        }
+        qx0.rotate_vec3x4(xa).store_unaligned_aos(tmp3.as_mut_ptr())
+        for k in 0..4 {
+            assert(vec3_eq(tmp3[k], q0_arr[k].rotate_vec3(va[k]), f32(1.0e-5)))
+        }
+        qx0.nlerp(qx1, qt).store_unaligned_aos(qout_raw.as_mut_ptr())
+        for k in 0..4 {
+            assert(quat_max_err_cover(Quat::from_f32x4(qout_raw[k]), q0_arr[k].nlerp(q1_arr[k], qt.get(usize(k)))) < f32(1.0e-6))
+        }
+        qx0.slerp(qx1, qt).store_unaligned_aos(qout_raw.as_mut_ptr())
+        for k in 0..4 {
+            ref_q := quat_slerp_ref(q0_arr[k], q1_arr[k], qt.get(usize(k)))
+            assert(quat_max_err_cover(Quat::from_f32x4(qout_raw[k]), ref_q) < f32(1.0e-6))
+        }
+        qx0.slerp_fast(qx1, qt).store_unaligned_aos(qout_raw.as_mut_ptr())
+        for k in 0..4 {
+            ref_q := quat_slerp_ref(q0_arr[k], q1_arr[k], qt.get(usize(k)))
+            assert(quat_max_err_cover(Quat::from_f32x4(qout_raw[k]), ref_q) < f32(2.0e-5))
+        }
+        zmix := [F32x4::zero(), q0_raw[1], F32x4::zero(), q1_raw[2]]
+        Quatx4::load_unaligned_aos(zmix.as_ptr()).normalize_or_identity().store_unaligned_aos(qout_raw.as_mut_ptr())
+        assert(quat_max_err_exact(Quat::from_f32x4(qout_raw[0]), Quat::identity()) < f32(1.0e-6))
+        assert(quat_max_err_exact(Quat::from_f32x4(qout_raw[1]), q0_arr[1]) < f32(1.0e-6))
+        assert(quat_max_err_exact(Quat::from_f32x4(qout_raw[2]), Quat::identity()) < f32(1.0e-6))
+    }
+
+    // Sphere4
+    s4_aos := [
+        vec4(f32(0.0), f32(0.0), f32(0.0), f32(1.0)),
+        vec4(f32(5.0), f32(0.0), f32(0.0), f32(1.0)),
+        vec4(f32(-1.0), f32(0.0), f32(0.0), f32(0.5)),
+        vec4(f32(-2.0), f32(0.0), f32(0.0), f32(0.5)),
+    ]
+    s4_other := Sphere4::new(F32x4::splat(f32(0.5)), F32x4::zero(), F32x4::zero(), F32x4::splat(f32(1.0)))
+    unsafe {
+        s4 := Sphere4::load_unaligned_aos(s4_aos.as_ptr())
+        // Plane x >= 0 => nx=1, ny=0, nz=0, d=0
+        in_m := I32x4::from_v128(s4.inside_plane_mask(F32x4::splat(f32(1.0)), F32x4::zero(), F32x4::zero(), F32x4::zero()))
+        assert(in_m.get(usize(0)) == -1 && in_m.get(usize(1)) == -1 && in_m.get(usize(2)) == 0 && in_m.get(usize(3)) == 0)
+        hit_m := I32x4::from_v128(s4.intersects_sphere4(s4_other))
+        assert(hit_m.get(usize(0)) == -1 && hit_m.get(usize(1)) == 0 && hit_m.get(usize(2)) == -1 && hit_m.get(usize(3)) == 0)
+    }
+
+    // SoA4 batch kernels across tail counts 0, 1, 3, 4, 5, 17
+    for count4 in [0, 1, 3, 4, 5, 17] {
+        mut va_s: []Vec3x4 = []
+        mut vb_s: []Vec3x4 = []
+        mut out_dot: []F32x4 = []
+        mut out_cross: []Vec3x4 = []
+        mut out_norm: []Vec3x4 = []
+        mut qa_s: []Quatx4 = []
+        mut qb_s: []Quatx4 = []
+        mut qt_s: []F32x4 = []
+        mut out_qm: []Quatx4 = []
+        mut out_qs: []Quatx4 = []
+        mut va_ref: []Vec3 = []
+        mut vb_ref: []Vec3 = []
+        mut qa_ref: []Quat = []
+        mut qb_ref: []Quat = []
+
+        for g in 0..count4 {
+            mut v0a: [Vec3; 4] = [Vec3::zero(); 4]
+            mut v0b: [Vec3; 4] = [Vec3::zero(); 4]
+            mut q0a: [F32x4; 4] = [F32x4::zero(); 4]
+            mut q0b: [F32x4; 4] = [F32x4::zero(); 4]
+            mut tl: [f32; 4] = [f32(0.0); 4]
+            for k in 0..4 {
+                v0a[k] = if (g * 4 + k) % 9 == 0 { Vec3::zero() } else { rng.next_vec3(f32(-5.0), f32(5.0)) }
+                v0b[k] = rng.next_vec3(f32(-5.0), f32(5.0))
+                va_ref.push(v0a[k])
+                vb_ref.push(v0b[k])
+
+                qa := rng.next_unit_quat()
+                mut qb := rng.next_unit_quat()
+                mode := (g * 4 + k) % 4
+                if mode == 1 { qb = qb.neg() }
+                if mode == 2 { qb = qa.mul(Quat::from_axis_angle(Vec3::unit_y(), f32(0.005))).normalize() }
+                if mode == 3 { qb = qa }
+                if qa.dot(qb) < f32(0.0) && mode == 0 { qb = qb.neg() }
+                qa_ref.push(qa)
+                qb_ref.push(qb)
+                q0a[k] = qa.to_f32x4()
+                q0b[k] = qb.to_f32x4()
+                tl[k] = rng.next_f32()
+            }
+            va_s.push(Vec3x4::from_vec3s(v0a[0], v0a[1], v0a[2], v0a[3]))
+            vb_s.push(Vec3x4::from_vec3s(v0b[0], v0b[1], v0b[2], v0b[3]))
+            out_dot.push(F32x4::zero())
+            out_cross.push(Vec3x4::zero())
+            out_norm.push(Vec3x4::zero())
+            unsafe {
+                qa_s.push(Quatx4::load_unaligned_aos(q0a.as_ptr()))
+                qb_s.push(Quatx4::load_unaligned_aos(q0b.as_ptr()))
+            }
+            qt_s.push(F32x4::new(tl[0], tl[1], tl[2], tl[3]))
+            out_qm.push(Quatx4::zero())
+            out_qs.push(Quatx4::zero())
+        }
+
+        unsafe {
+            vec3x4_dot_batch(out_dot.as_mut_ptr(), va_s.as_ptr(), vb_s.as_ptr(), usize(count4))
+            vec3x4_cross_batch(out_cross.as_mut_ptr(), va_s.as_ptr(), vb_s.as_ptr(), usize(count4))
+            vec3x4_normalize_batch(out_norm.as_mut_ptr(), va_s.as_ptr(), usize(count4))
+            quatx4_mul_batch(out_qm.as_mut_ptr(), qa_s.as_ptr(), qb_s.as_ptr(), usize(count4))
+            quatx4_slerp_batch(out_qs.as_mut_ptr(), qa_s.as_ptr(), qb_s.as_ptr(), qt_s.as_ptr(), usize(count4))
+        }
+
+        mut tc: []Vec3 = [Vec3::zero(), Vec3::zero(), Vec3::zero(), Vec3::zero()]
+        mut tn: []Vec3 = [Vec3::zero(), Vec3::zero(), Vec3::zero(), Vec3::zero()]
+        mut tm: []F32x4 = [F32x4::zero(), F32x4::zero(), F32x4::zero(), F32x4::zero()]
+        mut ts: []F32x4 = [F32x4::zero(), F32x4::zero(), F32x4::zero(), F32x4::zero()]
+        for g in 0..count4 {
+            unsafe {
+                out_cross[g].store_unaligned_aos(tc.as_mut_ptr())
+                out_norm[g].store_unaligned_aos(tn.as_mut_ptr())
+                out_qm[g].store_unaligned_aos(tm.as_mut_ptr())
+                out_qs[g].store_unaligned_aos(ts.as_mut_ptr())
+            }
+            for k in 0..4 {
+                idx := g * 4 + k
+                assert(approx(out_dot[g].get(usize(k)), va_ref[idx].dot(vb_ref[idx]), f32(1.0e-5)))
+                assert(vec3_eq(tc[k], va_ref[idx].cross(vb_ref[idx]), f32(1.0e-5)))
+                assert(vec3_eq(tn[k], va_ref[idx].normalize_or_zero(), f32(1.0e-5)))
+                assert(quat_max_err_exact(Quat::from_f32x4(tm[k]), qa_ref[idx].mul(qb_ref[idx])) < f32(1.0e-6))
+                ref_q := quat_slerp_ref(qa_ref[idx], qb_ref[idx], qt_s[g].get(usize(k)))
+                assert(quat_max_err_cover(Quat::from_f32x4(ts[k]), ref_q) < f32(1.0e-6))
+            }
+        }
+    }
+}
+
+// ---- 3. Matrices: Mat2, Mat3, Mat3A, Mat4, Affine3A, Trs ----
+
+@test fn mat2_mat3_mat3a_ops() {
+    // Mat2
+    m2a := Mat2::from_cols(vec2(f32(2.0), f32(1.0)), vec2(f32(5.0), f32(3.0)))
+    m2b := Mat2::from_angle(f32(0.73))
+    m2c := Mat2::from_scale(vec2(f32(2.0), f32(-3.0)))
+    assert(m2a.mul(Mat2::identity()).approx_eq(m2a, f32(1.0e-6)))
+    assert(m2a.mul(m2b).mul(m2c).approx_eq(m2a.mul(m2b.mul(m2c)), f32(1.0e-5)))
+    assert(m2a.mul(m2a.inverse()).approx_eq(Mat2::identity(), f32(1.0e-5)))
+    assert(approx(m2a.determinant(), f32(1.0), f32(1.0e-6)))
+    assert(m2a.transpose().transpose().approx_eq(m2a, f32(0.0)))
+    assert(Mat2::from_cols(vec2(f32(1.0), f32(2.0)), vec2(f32(2.0), f32(4.0))).inverse().approx_eq(Mat2::zero(), f32(0.0)))
+    assert(vec2_eq(m2b.mul_vec2(Vec2::unit_x()), vec2(f32(0.73).cos(), f32(0.73).sin()), f32(1.0e-6)))
+    assert(vec2_eq(m2a.c0(), vec2(f32(2.0), f32(1.0)), f32(0.0)))
+    assert(vec2_eq(m2a.c1(), vec2(f32(5.0), f32(3.0)), f32(0.0)))
+    assert(Mat2::from_array(m2a.to_array()).approx_eq(m2a, f32(0.0)))
+    assert(Mat2::from_f32x4(F32x4::new(f32(2.0), f32(1.0), f32(5.0), f32(3.0))).approx_eq(m2a, f32(0.0)))
+
+    // Mat3 & Mat3A
+    m3 := Mat3::from_cols(
+        vec3(f32(2.0), f32(1.0), f32(0.0)),
+        vec3(f32(0.0), f32(3.0), f32(-1.0)),
+        vec3(f32(4.0), f32(-2.0), f32(5.0)),
+    )
+    assert(m3.mul(&Mat3::identity()).approx_eq(&m3, f32(1.0e-6)))
+    assert(m3.mul(&m3.inverse()).approx_eq(&Mat3::identity(), f32(1.0e-5)))
+    assert(m3.transpose().transpose().approx_eq(&m3, f32(0.0)))
+    assert(approx(m3.determinant(), f32(2.0 * (15.0 - 2.0) + 4.0 * (-1.0)), f32(1.0e-5)))
+    sing3 := Mat3::from_cols(Vec3::unit_x(), Vec3::unit_x().scale(f32(2.0)), Vec3::unit_y())
+    assert(sing3.inverse().approx_eq(&Mat3::zero(), f32(0.0)))
+
+    m3a := m3.to_mat3a()
+    assert(Mat3::from_mat3a(&m3a).approx_eq(&m3, f32(0.0)))
+    assert(m3a.mul(&m3a.inverse()).approx_eq(&Mat3A::identity(), f32(1.0e-5)))
+    assert(m3a.transpose().transpose().approx_eq(&m3a, f32(0.0)))
+    assert(approx(m3a.determinant(), m3.determinant(), f32(1.0e-5)))
+    q := Quat::from_axis_angle(vec3(f32(1.0), f32(-2.0), f32(3.0)), f32(1.2)).normalize()
+    mq := Mat3A::from_quat(q)
+    v := vec3(f32(1.5), f32(-2.5), f32(0.75))
+    assert(vec3a_eq(mq.mul_vec3a(v.to_vec3a()), q.rotate_vec3a(v.to_vec3a()), f32(1.0e-5)))
+    assert(vec3a_eq(Mat3A::from_scale(vec3a(f32(2.0), f32(3.0), f32(4.0))).mul_vec3a(vec3a(f32(1.0), f32(1.0), f32(1.0))), vec3a(f32(2.0), f32(3.0), f32(4.0)), f32(0.0)))
+    assert(vec3_eq(m3.mul_vec3(v), m3a.mul_vec3a(v.to_vec3a()).to_vec3(), f32(1.0e-5)))
+    assert(m3a.mul(&Mat3A::from_cols(Vec3A::unit_x(), Vec3A::unit_y(), Vec3A::unit_z())).approx_eq(&m3a, f32(1.0e-6)))
+    assert(sing3.to_mat3a().inverse().approx_eq(&Mat3A::zero(), f32(0.0)))
+}
+
+@test fn mat4_affine_trs_ops_and_projections() {
+    mut rng := Rng::new(u64(0x3333_4444_5555_6666))
+    id := Mat4::identity()
+
+    // Identity, associativity, mul_into aliasing, transpose aliasing
+    a := rng.next_general_mat4()
+    b := rng.next_general_mat4()
+    c := rng.next_general_mat4()
+    assert(mat4_eq(&a.mul(&id), &a, f32(1.0e-6)))
+    assert(mat4_eq(&id.mul(&a), &a, f32(1.0e-6)))
+    assert(mat4_eq(&a.mul(&b).mul(&c), &a.mul(&b.mul(&c)), f32(1.0e-4)))
+
+    mut mut_m := Mat4::zero()
+    a.transpose_into(&mut mut_m)
+    assert(mat4_eq(&mut_m, &a.transpose(), f32(0.0)))
+    mut mut_m2 := Mat4::zero()
+    mut_m.transpose_into(&mut mut_m2)
+    assert(mat4_eq(&mut_m2, &a, f32(0.0)))
+
+    mut mul_out := Mat4::zero()
+    a.mul_into(&b, &mut mul_out)
+    assert(mat4_eq(&mul_out, &a.mul(&b), f32(0.0)))
+
+    // General non-symmetric inverses: |M * inv - I| < 2e-6
+    for _ in 0..32 {
+        m := rng.next_general_mat4()
+        inv_opt := m.try_inverse(f32(1.0e-12))
+        assert(!inv_opt.is_none())
+        inv := inv_opt.unwrap()
+        assert(mat4_max_err(&m.mul(&inv), &id) < f32(2.0e-6))
+        assert(mat4_max_err(&inv.mul(&m), &id) < f32(2.0e-6))
+        assert(mat4_eq(&m.inverse(), &inv, f32(0.0)))
+        mut im := Mat4::zero()
+        ok := m.inverse_into(&mut im)
+        assert(ok && mat4_eq(&im, &inv, f32(0.0)))
+        assert(approx(m.determinant() * inv.determinant(), f32(1.0), f32(1.0e-4)))
+    }
+
+    // Singular matrices
+    sing := Mat4::from_cols_vec4(
+        vec4(f32(1.0), f32(2.0), f32(3.0), f32(4.0)),
+        vec4(f32(2.0), f32(4.0), f32(6.0), f32(8.0)),
+        Vec4::unit_z(),
+        Vec4::unit_w(),
+    )
+    assert(sing.try_inverse(f32(0.0)).is_none())
+    assert(mat4_eq(&sing.inverse(), &Mat4::zero(), f32(0.0)))
+    assert(sing.try_inverse_affine(f32(0.0)).is_none())
+    assert(mat4_eq(&sing.inverse_affine(), &Mat4::zero(), f32(0.0)))
+    mut bad_out := Mat4::identity()
+    assert(!sing.inverse_into(&mut bad_out))
+    assert(mat4_eq(&bad_out, &Mat4::zero(), f32(0.0)))
+    // Epsilon threshold check
+    tiny := Mat4::from_diagonal(vec4(f32(1.0e-3), f32(1.0), f32(1.0), f32(1.0)))
+    assert(tiny.try_inverse(f32(1.0e-2)).is_none())
+    assert(!tiny.try_inverse(f32(1.0e-4)).is_none())
+
+    // Affine inverse (non-uniform scale + shear) and rigid inverse
+    for _ in 0..16 {
+        af := rng.next_affine_mat4()
+        ai := af.try_inverse_affine(f32(1.0e-12)).unwrap()
+        assert(mat4_max_err(&af.mul(&ai), &id) < f32(2.0e-6))
+        assert(mat4_eq(&af.inverse_affine(), &ai, f32(0.0)))
+        // Entries in ai can reach O(20-40) under |t| <= 20, so allow ~2 ULPs
+        assert(mat4_max_err(&ai, &af.inverse()) < f32(5.0e-6))
+    }
+    q := rng.next_unit_quat()
+    t := vec3(f32(3.5), f32(-7.25), f32(11.0))
+    rigid := Mat4::from_quat_translation(q, t)
+    assert(mat4_max_err(&rigid.mul(&rigid.inverse_rigid()), &id) < f32(2.0e-6))
+
+    // Projections: RH [0,1] Y-up, RH [0,1] Y-down (Storm), RH [-1,1] (GL), ortho, look_at
+    fov := f32(1.04719755) // 60 deg
+    aspect := f32(16.0) / f32(9.0)
+    zn := f32(0.1)
+    zf := f32(100.0)
+    p_zo := Mat4::perspective_rh_zo(fov, aspect, zn, zf)
+    p_zo_yd := Mat4::perspective_rh_zo_ydown(fov, aspect, zn, zf)
+    p_no := Mat4::perspective_rh_no(fov, aspect, zn, zf)
+
+    // Inverse of perspective_rh_zo
+    p_zo_inv := p_zo.inverse()
+    assert(mat4_max_err(&p_zo.mul(&p_zo_inv), &id) < f32(2.0e-6))
+
+    near_pt := vec4(f32(0.0), f32(0.0), -zn, f32(1.0))
+    far_pt := vec4(f32(0.0), f32(0.0), -zf, f32(1.0))
+    up_pt := vec4(f32(0.0), f32(1.0), f32(-2.0), f32(1.0))
+    right_pt := vec4(f32(1.0), f32(0.0), f32(-2.0), f32(1.0))
+
+    c_near := p_zo.mul_vec4(near_pt)
+    c_far := p_zo.mul_vec4(far_pt)
+    assert(approx(c_near.z() / c_near.w(), f32(0.0), f32(1.0e-5)))
+    assert(approx(c_far.z() / c_far.w(), f32(1.0), f32(1.0e-5)))
+    assert(p_zo.mul_vec4(up_pt).y() > f32(0.0))
+    assert(p_zo.mul_vec4(right_pt).x() > f32(0.0))
+    assert(approx(p_zo.mul_vec4(up_pt).y() / p_zo.mul_vec4(right_pt).x(), aspect, f32(1.0e-5)))
+
+    // Storm Y-down + [0, 1] depth
+    cd_near := p_zo_yd.mul_vec4(near_pt)
+    cd_far := p_zo_yd.mul_vec4(far_pt)
+    assert(approx(cd_near.z() / cd_near.w(), f32(0.0), f32(1.0e-5)))
+    assert(approx(cd_far.z() / cd_far.w(), f32(1.0), f32(1.0e-5)))
+    assert(approx(p_zo_yd.mul_vec4(up_pt).y(), -p_zo.mul_vec4(up_pt).y(), f32(1.0e-6)))
+
+    // OpenGL [-1, 1] depth
+    cn_near := p_no.mul_vec4(near_pt)
+    cn_far := p_no.mul_vec4(far_pt)
+    assert(approx(cn_near.z() / cn_near.w(), f32(-1.0), f32(1.0e-5)))
+    assert(approx(cn_far.z() / cn_far.w(), f32(1.0), f32(1.0e-5)))
+    assert(p_no.mul_vec4(up_pt).y() > f32(0.0))
+
+    // Orthographic [0, 1] Y-up and Y-down
+    o_zo := Mat4::orthographic_rh_zo(f32(-10.0), f32(20.0), f32(-5.0), f32(15.0), f32(1.0), f32(11.0))
+    assert(vec3_eq(o_zo.transform_point3(vec3(f32(-10.0), f32(-5.0), f32(-1.0))), vec3(f32(-1.0), f32(-1.0), f32(0.0)), f32(1.0e-5)))
+    assert(vec3_eq(o_zo.transform_point3(vec3(f32(20.0), f32(15.0), f32(-11.0))), vec3(f32(1.0), f32(1.0), f32(1.0)), f32(1.0e-5)))
+    o_yd := Mat4::orthographic_rh_zo_ydown(f32(-10.0), f32(20.0), f32(-5.0), f32(15.0), f32(1.0), f32(11.0))
+    assert(vec3_eq(o_yd.transform_point3(vec3(f32(-10.0), f32(-5.0), f32(-1.0))), vec3(f32(-1.0), f32(1.0), f32(0.0)), f32(1.0e-5)))
+    assert(vec3_eq(o_yd.transform_point3(vec3(f32(20.0), f32(15.0), f32(-11.0))), vec3(f32(1.0), f32(-1.0), f32(1.0)), f32(1.0e-5)))
+
+    // look_at_rh
+    eye := vec3(f32(3.0), f32(4.0), f32(5.0))
+    target := vec3(f32(1.0), f32(2.0), f32(-3.0))
+    view := Mat4::look_at_rh(eye, target, Vec3::unit_y())
+    assert(vec3_eq(view.transform_point3(eye), Vec3::zero(), f32(1.0e-5)))
+    vt := view.transform_point3(target).to_array()
+    assert(approx(vt[0], f32(0.0), f32(1.0e-5)) && approx(vt[1], f32(0.0), f32(1.0e-5)))
+    assert(approx(vt[2], -eye.distance(target), f32(1.0e-5)))
+    assert(mat4_max_err(&view.mul(&view.inverse_rigid()), &id) < f32(2.0e-6))
+
+    // Affine3A & Trs & transform_point3/vec3
+    s := vec3(f32(2.0), f32(-3.0), f32(0.5))
+    trs := Trs::from_vec3(t, q, s)
+    m_trs := Mat4::from_trs(&trs)
+    assert(mat4_eq(&m_trs, &Mat4::from_scale_rotation_translation(s, q, t), f32(1.0e-6)))
+    assert(mat4_eq(&trs.to_mat4(), &m_trs, f32(0.0)))
+    assert(mat4_eq(&Trs::identity().to_mat4(), &id, f32(0.0)))
+    assert(mat4_eq(&Trs::new(t.to_vec3a(), q, s.to_vec3a()).to_mat4(), &m_trs, f32(0.0)))
+
+    aff := trs.to_affine3a()
+    assert(mat4_eq(&aff.to_mat4(), &m_trs, f32(1.0e-6)))
+    assert(mat4_eq(&Affine3A::from_mat4(&m_trs).to_mat4(), &m_trs, f32(1.0e-6)))
+    assert(mat4_eq(&Affine3A::identity().to_mat4(), &id, f32(0.0)))
+    assert(mat4_eq(&aff.mul(&aff.inverse()).to_mat4(), &id, f32(2.0e-6)))
+    aff_r := Affine3A::from_scale_rotation_translation(Vec3A::one(), q, t.to_vec3a())
+    assert(mat4_eq(&aff_r.mul(&aff_r.inverse_rigid()).to_mat4(), &id, f32(2.0e-6)))
+    pt := vec3(f32(-1.25), f32(2.5), f32(4.0))
+    assert(vec3a_eq(aff.transform_point3a(pt.to_vec3a()), m_trs.transform_point3a(pt.to_vec3a()), f32(1.0e-5)))
+    assert(vec3_eq(m_trs.transform_point3(pt), m_trs.transform_point3a(pt.to_vec3a()).to_vec3(), f32(1.0e-5)))
+    assert(vec3a_eq(aff.transform_vector3a(pt.to_vec3a()), m_trs.transform_vec3a(pt.to_vec3a()), f32(1.0e-5)))
+    assert(vec3_eq(m_trs.transform_vec3(pt), m_trs.transform_vec3a(pt.to_vec3a()).to_vec3(), f32(1.0e-5)))
+    assert(vec4_eq(m_trs.row(3), vec4(f32(0.0), f32(0.0), f32(0.0), f32(1.0)), f32(0.0)))
+    assert(mat4_eq(&Mat4::from_translation(t).mul(&Mat4::from_quat(q)).mul(&Mat4::from_scale(s)), &m_trs, f32(1.0e-5)))
+}
+
+@test fn mat4_batch_and_chain_kernels() {
+    mut rng := Rng::new(u64(0x4444_5555_6666_7777))
+    id := Mat4::identity()
+    mut tbl: []Mat4 = []
+    for _ in 0..8 {
+        tbl.push(Mat4::from_quat_translation(rng.next_unit_quat(), rng.next_vec3(f32(-2.0), f32(2.0))))
+    }
+    mask := usize(7)
+
+    for n in [0, 1, 3, 5, 16, 33] {
+        mut ma: []Mat4 = []
+        mut mb: []Mat4 = []
+        mut mg: []Mat4 = []
+        mut maf: []Mat4 = []
+        mut mr: []Mat4 = []
+        mut out_m: []Mat4 = []
+        mut out_inv: []Mat4 = []
+        mut v4: []Vec4 = []
+        mut out_v4: []Vec4 = []
+        mut out_v4u: []Vec4 = []
+        mut p3: []Vec3 = []
+        mut out_p3: []Vec3 = []
+        mut p3a: []Vec3A = []
+        mut out_p3a: []Vec3A = []
+        mut ts: []Vec3 = []
+        mut qs: []Quat = []
+        mut ss: []Vec3 = []
+        mut trs_arr: []Trs = []
+        mut out_trs: []Mat4 = []
+        mut out_trss: []Mat4 = []
+        mut eyes: []Vec3 = []
+        mut targets: []Vec3 = []
+        mut fovs: []f32 = []
+        mut aspects: []f32 = []
+        mut zns: []f32 = []
+        mut zfs: []f32 = []
+        mut out_vp: []Mat4 = []
+
+        for i in 0..n {
+            ma.push(rng.next_general_mat4())
+            mb.push(rng.next_general_mat4())
+            // Insert one singular matrix at index 2
+            mg.push(if i == 2 { Mat4::zero() } else if i == 1 { Mat4::perspective_rh_zo(f32(1.0), f32(1.5), f32(0.1), f32(50.0)) } else { rng.next_general_mat4() })
+            maf.push(if i == 2 { Mat4::zero() } else { rng.next_affine_mat4() })
+            mr.push(Mat4::from_quat_translation(rng.next_unit_quat(), rng.next_vec3(f32(-10.0), f32(10.0))))
+            out_m.push(Mat4::zero())
+            out_inv.push(Mat4::zero())
+
+            v4.push(rng.next_vec4(f32(-5.0), f32(5.0)))
+            out_v4.push(Vec4::zero())
+            out_v4u.push(Vec4::zero())
+            p3.push(rng.next_vec3(f32(-5.0), f32(5.0)))
+            out_p3.push(Vec3::zero())
+            p3a.push(rng.next_vec3(f32(-5.0), f32(5.0)).to_vec3a())
+            out_p3a.push(Vec3A::zero())
+
+            t := rng.next_vec3(f32(-10.0), f32(10.0))
+            q := rng.next_unit_quat()
+            s := vec3(rng.range(f32(0.5), f32(3.0)), rng.range(f32(0.5), f32(3.0)), rng.range(f32(0.5), f32(3.0)))
+            ts.push(t); qs.push(q); ss.push(s)
+            trs_arr.push(Trs::from_vec3(t, q, s))
+            out_trs.push(Mat4::zero())
+            out_trss.push(Mat4::zero())
+
+            eyes.push(rng.next_vec3(f32(-5.0), f32(5.0)))
+            targets.push(eyes[i].add(vec3(rng.range(f32(-2.0), f32(2.0)), rng.range(f32(-1.0), f32(1.0)), f32(-10.0))))
+            fovs.push(rng.range(f32(0.5), f32(1.8)))
+            aspects.push(rng.range(f32(0.8), f32(2.2)))
+            zns.push(rng.range(f32(0.1), f32(2.0)))
+            zfs.push(rng.range(f32(20.0), f32(500.0)))
+            out_vp.push(Mat4::zero())
+        }
+
+        // Chains
+        mut ref_ct := id
+        mut ref_c := id
+        for i in 0..n {
+            ref_ct = ref_ct.mul(&tbl[usize(i).bit_and(mask)])
+            ref_c = ref_c.mul(&mr[i])
+        }
+        u := Mat4::from_quat_translation(rng.next_unit_quat(), vec3(f32(1.0), f32(-2.0), f32(3.0)))
+        up := Vec3::unit_y()
+        unsafe {
+            assert(mat4_max_err(&mat4_mul_chain_table(tbl.as_ptr(), mask, usize(n)), &ref_ct) < f32(2.0e-4))
+            assert(mat4_max_err(&mat4_mul_chain(mr.as_ptr(), usize(n)), &ref_c) < f32(2.0e-4))
+
+            mat4_mul_batch(ma.as_ptr(), mb.as_ptr(), out_m.as_mut_ptr(), usize(n))
+            mat4_mul_vec4_uniform_batch(&u, v4.as_ptr(), out_v4u.as_mut_ptr(), usize(n))
+            mat4_mul_vec4_batch(tbl.as_ptr(), mask, v4.as_ptr(), out_v4.as_mut_ptr(), usize(n))
+            mat4_transform_point3_batch(tbl.as_ptr(), mask, p3.as_ptr(), out_p3.as_mut_ptr(), usize(n))
+            mat4_transform_point3a_uniform_batch(&u, p3a.as_ptr(), out_p3a.as_mut_ptr(), usize(n))
+            mat4_from_trs_batch(ts.as_ptr(), qs.as_ptr(), ss.as_ptr(), out_trs.as_mut_ptr(), usize(n))
+            mat4_from_trs_struct_batch(trs_arr.as_ptr(), out_trss.as_mut_ptr(), usize(n))
+            mat4_perspective_look_at_batch(eyes.as_ptr(), targets.as_ptr(), up, fovs.as_ptr(), aspects.as_ptr(), zns.as_ptr(), zfs.as_ptr(), out_vp.as_mut_ptr(), usize(n))
+        }
+
+        for i in 0..n {
+            assert(mat4_max_err(&out_m[i], &ma[i].mul(&mb[i])) < f32(1.0e-4))
+            assert(vec4_eq(out_v4u[i], u.mul_vec4(v4[i]), f32(1.0e-5)))
+            assert(vec4_eq(out_v4[i], tbl[usize(i).bit_and(mask)].mul_vec4(v4[i]), f32(1.0e-5)))
+            assert(vec3_eq(out_p3[i], tbl[usize(i).bit_and(mask)].transform_point3(p3[i]), f32(1.0e-5)))
+            assert(vec3a_eq(out_p3a[i], u.transform_point3a(p3a[i]), f32(1.0e-5)))
+            assert(out_p3a[i].to_f32x4().get(usize(3)) == f32(0.0))
+            ref_trs := Mat4::from_scale_rotation_translation(ss[i], qs[i], ts[i])
+            assert(mat4_max_err(&out_trs[i], &ref_trs) < f32(1.0e-5))
+            assert(mat4_max_err(&out_trss[i], &ref_trs) < f32(1.0e-5))
+            ref_vp := Mat4::perspective_rh_zo(fovs[i], aspects[i], zns[i], zfs[i]).mul(&Mat4::look_at_rh(eyes[i], targets[i], up))
+            assert(mat4_max_err(&out_vp[i], &ref_vp) < f32(2.0e-4))
+        }
+
+        // Batch inverse general / affine / rigid + transpose (out-of-place AND in-place aliasing!)
+        unsafe {
+            mat4_inverse_general_batch(mg.as_ptr(), out_inv.as_mut_ptr(), usize(n))
+        }
+        for i in 0..n {
+            if i == 2 {
+                assert(mat4_eq(&out_inv[i], &Mat4::zero(), f32(0.0)))
+            } else {
+                assert(mat4_max_err(&mg[i].mul(&out_inv[i]), &id) < f32(2.0e-6))
+            }
+        }
+        mut mg_ip := mg
+        unsafe { mat4_inverse_general_batch(mg_ip.as_ptr(), mg_ip.as_mut_ptr(), usize(n)) }
+        for i in 0..n { assert(mat4_eq(&mg_ip[i], &out_inv[i], f32(0.0))) }
+
+        unsafe {
+            mat4_inverse_affine_batch(maf.as_ptr(), out_inv.as_mut_ptr(), usize(n))
+        }
+        for i in 0..n {
+            if i == 2 {
+                assert(mat4_eq(&out_inv[i], &Mat4::zero(), f32(0.0)))
+            } else {
+                // Sheared affine with |t| <= 20 can incur ~8e-6 f32 cancellation in M * inv; verify exact match vs scalar too
+                assert(mat4_max_err(&maf[i].mul(&out_inv[i]), &id) < f32(1.0e-5))
+                assert(mat4_max_err(&out_inv[i], &maf[i].inverse_affine()) < f32(1.0e-5))
+            }
+        }
+        mut maf_ip := maf
+        unsafe { mat4_inverse_affine_batch(maf_ip.as_ptr(), maf_ip.as_mut_ptr(), usize(n)) }
+        for i in 0..n { assert(mat4_eq(&maf_ip[i], &out_inv[i], f32(0.0))) }
+
+        unsafe {
+            mat4_inverse_rigid_batch(mr.as_ptr(), out_inv.as_mut_ptr(), usize(n))
+        }
+        for i in 0..n {
+            // Rigid translation in [-10, 10] gives ~6-9e-6 f32 rounding in R * (-R^T t) + t
+            assert(mat4_max_err(&mr[i].mul(&out_inv[i]), &id) < f32(1.0e-5))
+            assert(mat4_max_err(&out_inv[i], &mr[i].inverse_rigid()) < f32(2.0e-6))
+        }
+        mut mr_ip := mr
+        unsafe { mat4_inverse_rigid_batch(mr_ip.as_ptr(), mr_ip.as_mut_ptr(), usize(n)) }
+        for i in 0..n { assert(mat4_eq(&mr_ip[i], &out_inv[i], f32(0.0))) }
+
+        unsafe {
+            mat4_transpose_batch(ma.as_ptr(), out_m.as_mut_ptr(), usize(n))
+        }
+        for i in 0..n { assert(mat4_eq(&out_m[i], &ma[i].transpose(), f32(0.0))) }
+        mut ma_ip := ma
+        unsafe { mat4_transpose_batch(ma_ip.as_ptr(), ma_ip.as_mut_ptr(), usize(n)) }
+        for i in 0..n { assert(mat4_eq(&ma_ip[i], &out_m[i], f32(0.0))) }
+    }
+}
+
+// ---- 4. Quat & DualQuat ----
+
+@test fn quat_and_dualquat_core() {
+    mut rng := Rng::new(u64(0x5555_6666_7777_8888))
+    qi := Quat::new(f32(1.0), f32(0.0), f32(0.0), f32(0.0))
+    qj := Quat::from_xyzw(f32(0.0), f32(1.0), f32(0.0), f32(0.0))
+    qk := Quat::from_array([f32(0.0), f32(0.0), f32(1.0), f32(0.0)])
+    id := Quat::identity()
+    assert(id.x() == f32(0.0) && id.y() == f32(0.0) && id.z() == f32(0.0) && id.w() == f32(1.0))
+    assert(quat_max_err_exact(qi.mul(qj), qk) == f32(0.0))
+    assert(quat_max_err_exact(qj.mul(qi), qk.neg()) == f32(0.0))
+    assert(quat_max_err_exact(qj.mul(qk), qi) == f32(0.0))
+    assert(quat_max_err_exact(qk.mul(qi), qj) == f32(0.0))
+    assert(quat_max_err_exact(qi.mul(qi), id.neg()) == f32(0.0))
+
+    // normalize / normalize_or_identity / normalize_fast / conjugate / inverse / double-cover approx_eq
+    z := Quat::new(f32(0.0), f32(0.0), f32(0.0), f32(0.0))
+    assert(quat_max_err_exact(z.normalize_or_identity(), id) == f32(0.0))
+    assert(quat_max_err_exact(z.inverse(), id) == f32(0.0))
+    un := Quat::new(f32(1.0), f32(2.0), f32(3.0), f32(4.0))
+    assert(approx(un.length_sq(), f32(30.0), f32(1.0e-6)))
+    assert(approx(un.length(), f32(30.0).sqrt(), f32(1.0e-6)))
+    assert(approx(un.normalize().length(), f32(1.0), f32(1.0e-6)))
+    // 1-NR Lomont rsqrt_nr1 (~1.75e-3 max relative error)
+    assert(approx(un.normalize_fast().length(), f32(1.0), f32(2.0e-3)))
+    assert(quat_max_err_exact(un.mul(un.inverse()), id) < f32(1.0e-5))
+    assert(quat_max_err_exact(un.normalize().conjugate(), un.normalize().inverse()) < f32(1.0e-6))
+    assert(un.normalize().approx_eq(un.normalize().neg(), f32(1.0e-6)))
+    assert(quat_max_err_exact(Quat::from_axis_angle(Vec3::zero(), f32(1.2)), id) == f32(0.0))
+
+    // Hamilton mul & rotate_vec3 match Mat4
+    for _ in 0..32 {
+        qa := rng.next_unit_quat()
+        qb := rng.next_unit_quat()
+        v := rng.next_vec3(f32(-5.0), f32(5.0))
+        assert(mat4_max_err(&qa.mul(qb).to_mat4(), &qa.to_mat4().mul(&qb.to_mat4())) < f32(1.0e-5))
+        assert(vec3_eq(qa.rotate_vec3(v), qa.to_mat4().transform_vec3(v), f32(1.0e-5)))
+        assert(vec3a_eq(qa.rotate_vec3a(v.to_vec3a()), qa.to_mat4().transform_vec3a(v.to_vec3a()), f32(1.0e-5)))
+        rv4 := qa.rotate_f32x4(v.to_vec3a().to_f32x4())
+        assert(vec3_eq(vec3(rv4.get(usize(0)), rv4.get(usize(1)), rv4.get(usize(2))), qa.rotate_vec3(v), f32(1.0e-5)))
+    }
+
+    // Euler YXZ: Ry(yaw) * Rx(pitch) * Rz(roll) & round-trip
+    angles := [
+        vec3(f32(0.3), f32(0.7), f32(-0.5)),
+        vec3(f32(-0.8), f32(1.2), f32(0.4)),
+        vec3(f32(0.0), f32(2.1), f32(-1.3)),
+        vec3(f32(0.6), f32(-2.2), f32(2.5)),
+    ]
+    for e in angles {
+        p := e.to_array()[0]; y := e.to_array()[1]; r := e.to_array()[2]
+        qe := Quat::from_euler_yxz(p, y, r)
+        qmul := Quat::from_rotation_y(y).mul(Quat::from_rotation_x(p)).mul(Quat::from_rotation_z(r))
+        assert(quat_max_err_cover(qe, qmul) < f32(1.0e-6))
+        back := qe.to_euler_yxz()
+        assert(vec3_eq(back, e, f32(1.0e-5)))
+    }
+
+    // Shepperd from_mat4 / from_mat3a across ALL 4 trace branches!
+    pi := f32(3.14159265)
+    branch_quats := [
+        Quat::from_axis_angle(vec3(f32(1.0), f32(1.0), f32(0.0)), f32(0.3)).normalize(), // trace > 0
+        Quat::from_axis_angle(vec3(f32(1.0), f32(0.1), f32(0.05)), pi).normalize(), // m00 largest
+        Quat::from_axis_angle(vec3(f32(0.05), f32(1.0), f32(0.1)), pi).normalize(), // m11 largest
+        Quat::from_axis_angle(vec3(f32(0.1), f32(0.05), f32(1.0)), pi).normalize(), // m22 largest
+    ]
+    mut hit0 := false; mut hit1 := false; mut hit2 := false; mut hit3 := false
+    for bq in branch_quats {
+        m := bq.to_mat4()
+        ma := m.to_cols_array()
+        m00 := ma[0]; m11 := ma[5]; m22 := ma[10]
+        tr := m00 + m11 + m22
+        if tr > f32(0.0) { hit0 = true }
+        else if m00 > m11 && m00 > m22 { hit1 = true }
+        else if m11 > m22 { hit2 = true }
+        else { hit3 = true }
+        assert(quat_max_err_cover(Quat::from_mat4(&m), bq) < f32(1.0e-5))
+        assert(quat_max_err_cover(Quat::from_mat3a(&bq.to_mat3a()), bq) < f32(1.0e-5))
+    }
+    assert(hit0 && hit1 && hit2 && hit3)
+
+    // slerp (< 1e-6), slerp_fast (< 2e-5), nlerp vs high-res f64 reference
+    mut max_slerp := f32(0.0)
+    mut max_fast := f32(0.0)
+    for k in 0..200 {
+        qa := rng.next_unit_quat()
+        mut qb := rng.next_unit_quat()
+        if k % 5 == 0 { qb = qa.mul(Quat::from_axis_angle(Vec3::unit_x(), f32(0.002))).normalize() } // d > 0.9995
+        if k % 5 == 1 { qb = qa.neg() } // d == -1.0
+        if k % 5 == 2 { qb = qa.mul(Quat::from_axis_angle(Vec3::unit_z(), f32(1.5707963))).normalize() } // d ~ 0
+        if k % 5 == 3 && qa.dot(qb) > f32(0.0) { qb = qb.neg() } // d < 0 antipodal
+        for ti in 0..5 {
+            t := f32(ti) * f32(0.25)
+            ref_q := quat_slerp_ref(qa, qb, t)
+            e_s := quat_max_err_cover(qa.slerp(qb, t), ref_q)
+            e_f := quat_max_err_cover(qa.slerp_fast(qb, t), ref_q)
+            if e_s > max_slerp { max_slerp = e_s }
+            if e_f > max_fast { max_fast = e_f }
+            // Check nlerp endpoints & shortest-arc hemisphere
+            nl := qa.nlerp(qb, t)
+            assert(approx(nl.length(), f32(1.0), f32(1.0e-5)))
+            if ti == 0 { assert(quat_max_err_cover(nl, qa) < f32(1.0e-5)) }
+            if ti == 4 { assert(quat_max_err_cover(nl, qb) < f32(1.0e-5)) }
+        }
+    }
+    assert(max_slerp < f32(1.0e-6))
+    assert(max_fast < f32(2.0e-5))
+
+    // DualQuat
+    q0 := Quat::from_axis_angle(vec3(f32(0.0), f32(1.0), f32(0.0)), f32(0.9)).normalize()
+    t0 := vec3(f32(3.0), f32(-4.0), f32(5.0))
+    dq0 := DualQuat::from_rotation_translation(q0, t0)
+    pt := vec3(f32(1.0), f32(2.0), f32(-1.0))
+    assert(vec3_eq(dq0.translation(), t0, f32(1.0e-5)))
+    assert(vec3_eq(dq0.transform_point(pt), Mat4::from_quat_translation(q0, t0).transform_point3(pt), f32(1.0e-5)))
+    assert(vec3_eq(dq0.transform_dir(pt), q0.rotate_vec3(pt), f32(1.0e-5)))
+    assert(vec3_eq(DualQuat::identity().transform_point(pt), pt, f32(1.0e-6)))
+    assert(vec3_eq(DualQuat::from_mat4(&Mat4::from_quat_translation(q0, t0)).transform_point(pt), dq0.transform_point(pt), f32(1.0e-5)))
+    assert(vec3_eq(DualQuat::new(Quat::new(f32(0.0), f32(0.0), f32(0.0), f32(0.0)), Quat::identity()).normalize().transform_point(pt), pt, f32(1.0e-6)))
+
+    // blend4 & blend4_slice shortest-hemisphere alignment (negated identical joint must not cancel!)
+    dq0_neg := DualQuat::from_rotation_translation(q0.neg(), t0)
+    pal := [dq0, dq0_neg]
+    b_slice := DualQuat::blend4_slice(&pal, [0, 1, -1, 99], [f32(0.5), f32(0.5), f32(0.5), f32(0.5)])
+    assert(vec3_eq(b_slice.transform_point(pt), dq0.transform_point(pt), f32(1.0e-5)))
+    unsafe {
+        b_raw := DualQuat::blend4(pal.as_ptr(), usize(pal.len), [0, 1, 0, 0], [f32(0.5), f32(0.5), f32(0.0), f32(0.0)])
+        assert(vec3_eq(b_raw.transform_point(pt), dq0.transform_point(pt), f32(1.0e-5)))
+        b_empty := DualQuat::blend4(pal.as_ptr(), usize(pal.len), [-1, 5, 0, 0], [f32(0.5), f32(0.5), f32(0.0), f32(0.0)])
+        assert(vec3_eq(b_empty.transform_point(pt), pt, f32(1.0e-6)))
+    }
+}
+
+@test fn quat_batch_and_chain_kernels() {
+    mut rng := Rng::new(u64(0x6666_7777_8888_9999))
+    mut tbl: []Quat = []
+    for _ in 0..8 { tbl.push(rng.next_unit_quat()) }
+    mask := usize(7)
+
+    for n in [0, 1, 3, 4, 5, 17, 33] {
+        mut qa: []Quat = []
+        mut qb: []Quat = []
+        mut qraw: []Quat = []
+        mut vs: []Vec3 = []
+        mut ts: []f32 = []
+        mut out_m: []Quat = []
+        mut out_n: []Quat = []
+        mut out_r: []Vec3 = []
+        mut out_s: []Quat = []
+        mut out_mat: []Mat4 = []
+
+        for i in 0..n {
+            a := rng.next_unit_quat()
+            mut b := rng.next_unit_quat()
+            if i % 6 == 1 { b = b.neg() }
+            if i % 6 == 2 { b = a.mul(Quat::from_axis_angle(Vec3::unit_y(), f32(0.004))).normalize() } // triggers nm fast-skip on single lane
+            if i % 6 == 3 { b = a }
+            if i % 6 == 4 { b = a.mul(Quat::from_axis_angle(Vec3::unit_z(), f32(1.5707963))).normalize() }
+            qa.push(a)
+            qb.push(b)
+            scale := if i % 3 == 0 { f32(0.001) } else if i % 3 == 1 { f32(1000.0) } else { f32(3.7) }
+            qraw.push(Quat::new(a.x() * scale, a.y() * scale, a.z() * scale, a.w() * scale))
+            vs.push(rng.next_vec3(f32(-5.0), f32(5.0)))
+            ts.push(rng.next_f32())
+            out_m.push(Quat::identity())
+            out_n.push(Quat::identity())
+            out_r.push(Vec3::zero())
+            out_s.push(Quat::identity())
+            out_mat.push(Mat4::zero())
+        }
+
+        mut ref_ct := Quat::identity()
+        mut ref_c := Quat::identity()
+        for i in 0..n {
+            ref_ct = ref_ct.mul(tbl[usize(i).bit_and(mask)])
+            ref_c = ref_c.mul(qa[i])
+        }
+
+        unsafe {
+            assert(quat_max_err_exact(quat_mul_chain_table(tbl.as_ptr(), mask, usize(n)), ref_ct) < f32(1.0e-4))
+            assert(quat_max_err_exact(quat_mul_chain(qa.as_ptr(), usize(n)), ref_c) < f32(1.0e-4))
+            quat_mul_batch(qa.as_ptr(), qb.as_ptr(), out_m.as_mut_ptr(), usize(n))
+            quat_normalize_batch(qraw.as_ptr(), out_n.as_mut_ptr(), usize(n))
+            quat_rotate_vec3_batch(qa.as_ptr(), vs.as_ptr(), out_r.as_mut_ptr(), usize(n))
+            quat_slerp_batch(qa.as_ptr(), qb.as_ptr(), ts.as_ptr(), out_s.as_mut_ptr(), usize(n))
+            quat_to_mat4_batch(qa.as_ptr(), out_mat.as_mut_ptr(), usize(n))
+        }
+
+        for i in 0..n {
+            assert(quat_max_err_exact(out_m[i], qa[i].mul(qb[i])) < f32(1.0e-6))
+            assert(quat_max_err_exact(out_n[i], qa[i]) < f32(1.0e-5))
+            assert(vec3_eq(out_r[i], qa[i].rotate_vec3(vs[i]), f32(1.0e-5)))
+            ref_q := quat_slerp_ref(qa[i], qb[i], ts[i])
+            assert(quat_max_err_cover(out_s[i], ref_q) < f32(1.0e-6))
+            assert(mat4_max_err(&out_mat[i], &qa[i].to_mat4()) < f32(1.0e-6))
+        }
+    }
+}
+
+// ---- 5. Geometry & culling ----
+
+@test fn geom_primitives_and_batches() {
+    mut rng := Rng::new(u64(0x7777_8888_9999_aaaa))
+
+    // Plane
+    pl := Plane::new(f32(0.0), f32(3.0), f32(4.0), f32(-10.0)).normalize()
+    assert(approx(pl.normal().length(), f32(1.0), f32(1.0e-6)))
+    assert(approx(pl.d(), f32(-2.0), f32(1.0e-6)))
+    assert(approx(pl.signed_distance(vec3a(f32(0.0), f32(0.0), f32(0.0))), f32(-2.0), f32(1.0e-6)))
+    assert(approx(pl.signed_distance_vec3(vec3(f32(0.0), f32(3.0), f32(4.0))), f32(3.0), f32(1.0e-6)))
+    assert(Plane::new(f32(0.0), f32(0.0), f32(0.0), f32(5.0)).normalize().d() == f32(5.0))
+    assert(Plane::from_f32x4(pl.to_f32x4()).d() == pl.d())
+
+    // Sphere
+    s0 := Sphere::new(f32(0.0), f32(0.0), f32(0.0), f32(2.0))
+    s1 := Sphere::from_center_radius(vec3(f32(3.0), f32(0.0), f32(0.0)), f32(1.0)) // tangent
+    s2 := Sphere::from_f32x4(F32x4::new(f32(3.5), f32(0.0), f32(0.0), f32(1.0))) // separated
+    assert(s0.intersects_sphere(s1))
+    assert(!s0.intersects_sphere(s2))
+    assert(s0.contains_point(vec3a(f32(1.0), f32(1.0), f32(1.0))))
+    assert(!s0.contains_point(vec3a(f32(2.1), f32(0.0), f32(0.0))))
+    assert(vec3a_eq(s1.center(), vec3a(f32(3.0), f32(0.0), f32(0.0)), f32(0.0)))
+    assert(s1.radius() == f32(1.0))
+
+    // Aabb & Arvo transform vs 8-corner brute force
+    b0 := Aabb::from_center_extents(vec3a(f32(1.0), f32(2.0), f32(3.0)), vec3a(f32(2.0), f32(3.0), f32(4.0)))
+    assert(vec3a_eq(b0.center(), vec3a(f32(1.0), f32(2.0), f32(3.0)), f32(1.0e-6)))
+    assert(vec3a_eq(b0.half_extents(), vec3a(f32(2.0), f32(3.0), f32(4.0)), f32(1.0e-6)))
+    assert(b0.contains_point(vec3a(f32(1.0), f32(2.0), f32(3.0))))
+    assert(!b0.contains_point(vec3a(f32(4.0), f32(2.0), f32(3.0))))
+    b1 := Aabb::from_vec3(vec3(f32(2.0), f32(4.0), f32(6.0)), vec3(f32(5.0), f32(6.0), f32(8.0)))
+    assert(b0.intersects(&b1))
+    bm := b0.merge(&b1)
+    assert(bm.contains_point(vec3a(f32(-1.0), f32(-1.0), f32(-1.0))))
+    assert(bm.contains_point(vec3a(f32(5.0), f32(6.0), f32(8.0))))
+    for _ in 0..24 {
+        m := rng.next_affine_mat4()
+        box := Aabb::from_center_extents(rng.next_vec3(f32(-3.0), f32(3.0)).to_vec3a(), rng.next_vec3(f32(0.1), f32(4.0)).to_vec3a())
+        arvo := box.transform(&m)
+        brute := aabb_transform_ref(&box, &m)
+        assert(vec3a_eq(arvo.center(), brute.center(), f32(1.0e-5)))
+        assert(vec3a_eq(arvo.half_extents(), brute.half_extents(), f32(1.0e-5)))
+    }
+
+    // Ray intersections
+    unit_box := Aabb::new(vec3a(f32(-1.0), f32(-1.0), f32(-1.0)), vec3a(f32(1.0), f32(1.0), f32(1.0)))
+    r_hit := Ray::from_vec3(vec3(f32(0.0), f32(0.0), f32(-5.0)), vec3(f32(0.0), f32(0.0), f32(1.0)))
+    assert(approx(r_hit.intersect_aabb(&unit_box).unwrap(), f32(4.0), f32(1.0e-5)))
+    assert(vec3a_eq(r_hit.at(f32(4.0)), vec3a(f32(0.0), f32(0.0), f32(-1.0)), f32(1.0e-5)))
+    r_inside := Ray::new(Vec3A::zero(), Vec3A::unit_x())
+    assert(approx(r_inside.intersect_aabb(&unit_box).unwrap(), f32(0.0), f32(0.0)))
+    r_miss := Ray::new(vec3a(f32(0.0), f32(5.0), f32(-5.0)), Vec3A::unit_z())
+    assert(r_miss.intersect_aabb(&unit_box).is_none())
+    r_behind := Ray::new(vec3a(f32(0.0), f32(0.0), f32(5.0)), Vec3A::unit_z())
+    assert(r_behind.intersect_aabb(&unit_box).is_none())
+
+    sp := Sphere::new(f32(0.0), f32(0.0), f32(0.0), f32(2.0))
+    assert(approx(r_hit.intersect_sphere(sp).unwrap(), f32(3.0), f32(1.0e-5)))
+    assert(approx(r_inside.intersect_sphere(sp).unwrap(), f32(2.0), f32(1.0e-5)))
+    assert(r_miss.intersect_sphere(sp).is_none())
+    assert(r_behind.intersect_sphere(sp).is_none())
+    r_tan := Ray::new(vec3a(f32(0.0), f32(2.0), f32(-5.0)), Vec3A::unit_z())
+    assert(approx(r_tan.intersect_sphere(sp).unwrap(), f32(5.0), f32(1.0e-5)))
+
+    // Frustum & FrustumSoA (RH ZO & RH NO)
+    vp_zo := Mat4::perspective_rh_zo(f32(1.04719755), f32(1.5), f32(1.0), f32(50.0)).mul(&Mat4::look_at_rh(Vec3::zero(), vec3(f32(0.0), f32(0.0), f32(-1.0)), Vec3::unit_y()))
+    f_zo := Frustum::from_mat4_rh_zo(&vp_zo)
+    fs_zo := f_zo.to_soa()
+    assert(f_zo.intersects_sphere(Sphere::new(f32(0.0), f32(0.0), f32(-10.0), f32(1.0))))
+    assert(!f_zo.intersects_sphere(Sphere::new(f32(0.0), f32(0.0), f32(-0.2), f32(0.5)))) // before near
+    assert(!f_zo.intersects_sphere(Sphere::new(f32(0.0), f32(0.0), f32(-52.0), f32(1.0)))) // beyond far
+    assert(f_zo.intersects_aabb(&Aabb::from_center_extents(vec3a(f32(0.0), f32(0.0), f32(-10.0)), Vec3A::one())))
+    assert(!fs_zo.intersects_aabb(&Aabb::from_center_extents(vec3a(f32(100.0), f32(0.0), f32(-10.0)), Vec3A::one())))
+    assert(FrustumSoA::from_mat4_rh_zo(&vp_zo).intersects_aabb(&Aabb::from_center_extents(vec3a(f32(0.0), f32(0.0), f32(-25.0)), Vec3A::one())))
+
+    vp_no := Mat4::perspective_rh_no(f32(1.04719755), f32(1.5), f32(1.0), f32(50.0)).mul(&Mat4::look_at_rh(Vec3::zero(), vec3(f32(0.0), f32(0.0), f32(-1.0)), Vec3::unit_y()))
+    f_no := Frustum::from_mat4_rh_no(&vp_no)
+    assert(f_no.intersects_sphere(Sphere::new(f32(0.0), f32(0.0), f32(-10.0), f32(1.0))))
+    assert(!f_no.intersects_sphere(Sphere::new(f32(0.0), f32(0.0), f32(-0.2), f32(0.5))))
+    assert(!f_no.intersects_sphere(Sphere::new(f32(0.0), f32(0.0), f32(-52.0), f32(1.0))))
+    assert(FrustumSoA::from_mat4_rh_no(&vp_no).intersects_aabb(&Aabb::from_center_extents(vec3a(f32(0.0), f32(0.0), f32(-25.0)), Vec3A::one())))
+
+    f_manual := Frustum::from_planes(
+        Plane::new(f32(1.0), f32(0.0), f32(0.0), f32(1.0)),
+        Plane::new(f32(-1.0), f32(0.0), f32(0.0), f32(1.0)),
+        Plane::new(f32(0.0), f32(1.0), f32(0.0), f32(1.0)),
+        Plane::new(f32(0.0), f32(-1.0), f32(0.0), f32(1.0)),
+        Plane::new(f32(0.0), f32(0.0), f32(1.0), f32(1.0)),
+        Plane::new(f32(0.0), f32(0.0), f32(-1.0), f32(1.0)),
+    )
+    assert(f_manual.intersects_sphere(Sphere::new(f32(0.0), f32(0.0), f32(0.0), f32(0.0))))
+    assert(f_manual.intersects_sphere(Sphere::new(f32(1.5), f32(0.0), f32(0.0), f32(0.5)))) // exact tangent x = 1.0
+    assert(!f_manual.intersects_sphere(Sphere::new(f32(1.51), f32(0.0), f32(0.0), f32(0.5))))
+
+    // frustum_cull_spheres_soa EXACT match vs scalar across edge/boundary & odd counts
+    for n in [0, 1, 3, 4, 5, 7, 17, 100] {
+        mut spheres: []Sphere = []
+        mut ref_vis := usize(0)
+        for i in 0..n {
+            sp_i := if i == 0 {
+                Sphere::new(f32(0.0), f32(0.0), f32(-10.0), f32(0.0)) // zero radius inside
+            } else if i == 1 {
+                Sphere::new(f32(0.0), f32(0.0), f32(-0.5), f32(0.5)) // tangent near plane
+            } else if i == 2 {
+                Sphere::new(f32(0.0), f32(0.0), f32(-50.5), f32(0.5)) // tangent far plane
+            } else if i == 3 {
+                Sphere::new(f32(0.0), f32(0.0), f32(-100.0), f32(60.0)) // giant sphere spanning frustum
+            } else {
+                Sphere::new(
+                    rng.range(f32(-30.0), f32(30.0)),
+                    rng.range(f32(-30.0), f32(30.0)),
+                    rng.range(f32(-65.0), f32(5.0)),
+                    rng.range(f32(0.0), f32(4.0)),
+                )
+            }
+            if f_zo.intersects_sphere(sp_i) { ref_vis = ref_vis + usize(1) }
+            spheres.push(sp_i)
+        }
+        unsafe {
+            got := frustum_cull_spheres(&f_zo, spheres.as_ptr(), usize(n))
+            got_soa := frustum_cull_spheres_soa(&fs_zo, spheres.as_ptr(), usize(n))
+            assert(got == ref_vis)
+            assert(got_soa == ref_vis)
+        }
+    }
+
+    // aabb_transform_batch, aabb_minmax_vec3_transform_batch, skinning_pipeline
+    for n in [0, 1, 3, 4, 5, 17, 33] {
+        mut mats: []Mat4 = []
+        mut aabbs: []Aabb = []
+        mut out_aabbs: []Aabb = []
+        mut mins: []Vec3 = []
+        mut maxs: []Vec3 = []
+        mut out_mins: []Vec3 = []
+        mut out_maxs: []Vec3 = []
+        mut ts: []Vec3 = []
+        mut qs: []Quat = []
+        mut ss: []Vec3 = []
+        mut vs: []Vec3 = []
+        mut out_sk: []Vec3 = []
+
+        for _ in 0..n {
+            mats.push(rng.next_affine_mat4())
+            b := Aabb::from_center_extents(rng.next_vec3(f32(-3.0), f32(3.0)).to_vec3a(), rng.next_vec3(f32(0.1), f32(4.0)).to_vec3a())
+            aabbs.push(b)
+            out_aabbs.push(Aabb::new(Vec3A::zero(), Vec3A::zero()))
+            mins.push(b.center().sub(b.half_extents()).to_vec3())
+            maxs.push(b.center().add(b.half_extents()).to_vec3())
+            out_mins.push(Vec3::zero())
+            out_maxs.push(Vec3::zero())
+            ts.push(rng.next_vec3(f32(-5.0), f32(5.0)))
+            qs.push(rng.next_unit_quat())
+            ss.push(vec3(rng.range(f32(0.5), f32(2.5)), rng.range(f32(0.5), f32(2.5)), rng.range(f32(0.5), f32(2.5))))
+            vs.push(rng.next_vec3(f32(-5.0), f32(5.0)))
+            out_sk.push(Vec3::zero())
+        }
+
+        unsafe {
+            aabb_transform_batch(mats.as_ptr(), aabbs.as_ptr(), out_aabbs.as_mut_ptr(), usize(n))
+            aabb_minmax_vec3_transform_batch(mats.as_ptr(), mins.as_ptr(), maxs.as_ptr(), out_mins.as_mut_ptr(), out_maxs.as_mut_ptr(), usize(n))
+            skinning_pipeline(mats.as_ptr(), ts.as_ptr(), qs.as_ptr(), ss.as_ptr(), vs.as_ptr(), out_sk.as_mut_ptr(), usize(n))
+        }
+
+        for i in 0..n {
+            brute := aabb_transform_ref(&aabbs[i], &mats[i])
+            assert(vec3a_eq(out_aabbs[i].center(), brute.center(), f32(1.0e-5)))
+            assert(vec3a_eq(out_aabbs[i].half_extents(), brute.half_extents(), f32(1.0e-5)))
+            bmin_ref := brute.center().sub(brute.half_extents()).to_vec3()
+            bmax_ref := brute.center().add(brute.half_extents()).to_vec3()
+            assert(vec3_eq(out_mins[i], bmin_ref, f32(1.0e-5)))
+            assert(vec3_eq(out_maxs[i], bmax_ref, f32(1.0e-5)))
+            local := Mat4::from_scale_rotation_translation(ss[i], qs[i], ts[i])
+            ref_v := mats[i].mul(&local).transform_point3(vs[i])
+            assert(vec3_eq(out_sk[i], ref_v, f32(1.0e-4)))
+        }
+    }
+}

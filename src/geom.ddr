@@ -1,0 +1,787 @@
+// Pure-Dunder 2.8.0 geometry & culling primitives (Plane, Frustum, FrustumSoA, Sphere, Aabb, Ray)
+// plus branchless SoA frustum culling, Arvo AABB transform, and fused skinning pipeline.
+capability unsafe
+
+import std.simd.{ F32x4, I32x4, U8x16 }
+import .internal.{
+    f32x4_dot3,
+    rsqrt_exact,
+    splat_x,
+    splat_y,
+    splat_z,
+    transpose_4x4,
+    zero_w,
+}
+import .mat.Mat4
+import .quat.Quat
+import .vec.{ Vec3, Vec3A }
+
+// ---- Plane ([nx, ny, nz, d], signed distance dot(n, p) + d >= 0 is inside) ----
+
+@repr(C, align(16))
+pub struct Plane {
+    v: F32x4,
+}
+
+impl Plane {
+    @inline(always)
+    @thread_safe
+    pub fn new(nx: f32, ny: f32, nz: f32, d: f32) -> Self {
+        Self { v: F32x4::new(nx, ny, nz, d) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_f32x4(v: F32x4) -> Self { Self { v: v } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_f32x4(&self) -> F32x4 { self.v }
+
+    @inline(always)
+    @thread_safe
+    pub fn normal(&self) -> Vec3A {
+        Vec3A::from_f32x4(zero_w(self.v))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn d(&self) -> f32 { self.v.get(usize(3)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn normalize(&self) -> Self {
+        n := zero_w(self.v)
+        l2 := f32x4_dot3(n, n)
+        if l2 == f32(0.0) { return * self }
+        Self { v: self.v.mul(F32x4::splat(rsqrt_exact(l2))) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn signed_distance(&self, p: Vec3A) -> f32 {
+        f32x4_dot3(self.v, p.v) + self.v.get(usize(3))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn signed_distance_vec3(&self, p: Vec3) -> f32 {
+        self.v.get(usize(0)) * p.x + self.v.get(usize(1)) * p.y +
+            self.v.get(usize(2)) * p.z + self.v.get(usize(3))
+    }
+}
+
+// ---- Sphere ([cx, cy, cz, r], single Q-reg) ----
+
+@repr(C, align(16))
+pub struct Sphere {
+    v: F32x4,
+}
+
+impl Sphere {
+    @inline(always)
+    @thread_safe
+    pub fn new(cx: f32, cy: f32, cz: f32, radius: f32) -> Self {
+        Self { v: F32x4::new(cx, cy, cz, radius) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_center_radius(center: Vec3, radius: f32) -> Self {
+        Self { v: F32x4::new(center.x, center.y, center.z, radius) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_f32x4(v: F32x4) -> Self { Self { v: v } }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_f32x4(&self) -> F32x4 { self.v }
+
+    @inline(always)
+    @thread_safe
+    pub fn center(&self) -> Vec3A {
+        Vec3A::from_f32x4(zero_w(self.v))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn radius(&self) -> f32 { self.v.get(usize(3)) }
+
+    @inline(always)
+    @thread_safe
+    pub fn intersects_sphere(&self, other: Self) -> bool {
+        d := zero_w(self.v.sub(other.v))
+        rs := self.v.get(usize(3)) + other.v.get(usize(3))
+        f32x4_dot3(d, d) <= rs * rs
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn contains_point(&self, p: Vec3A) -> bool {
+        d := zero_w(self.v.sub(p.v))
+        r := self.v.get(usize(3))
+        f32x4_dot3(d, d) <= r * r
+    }
+}
+
+// ---- Frustum (6 normalized inward-facing planes: Left, Right, Bottom, Top, Near, Far) ----
+
+@repr(C, align(16))
+pub struct Frustum {
+    left: Plane,
+    right: Plane,
+    bottom: Plane,
+    top: Plane,
+    near: Plane,
+    far: Plane,
+}
+
+impl Frustum {
+    @inline(always)
+    @thread_safe
+    pub fn from_planes(left: Plane, right: Plane, bottom: Plane, top: Plane, near: Plane, far: Plane) -> Self {
+        Self { left: left, right: right, bottom: bottom, top: top, near: near, far: far }
+    }
+
+    // Gribb-Hartmann extraction for right-handed [0, 1] depth (Vulkan/Metal/DirectX/Storm).
+    @inline(always)
+    @thread_safe
+    pub fn from_mat4_rh_zo(vp: &Mat4) -> Self {
+        (r0, r1, r2, r3) := transpose_4x4(vp.c0, vp.c1, vp.c2, vp.c3)
+        Self {
+            left: Plane { v: r3.add(r0) }.normalize(),
+            right: Plane { v: r3.sub(r0) }.normalize(),
+            bottom: Plane { v: r3.add(r1) }.normalize(),
+            top: Plane { v: r3.sub(r1) }.normalize(),
+            near: Plane { v: r2 }.normalize(),
+            far: Plane { v: r3.sub(r2) }.normalize(),
+        }
+    }
+
+    // Gribb-Hartmann extraction for right-handed [-1, 1] depth (OpenGL).
+    @inline(always)
+    @thread_safe
+    pub fn from_mat4_rh_no(vp: &Mat4) -> Self {
+        (r0, r1, r2, r3) := transpose_4x4(vp.c0, vp.c1, vp.c2, vp.c3)
+        Self {
+            left: Plane { v: r3.add(r0) }.normalize(),
+            right: Plane { v: r3.sub(r0) }.normalize(),
+            bottom: Plane { v: r3.add(r1) }.normalize(),
+            top: Plane { v: r3.sub(r1) }.normalize(),
+            near: Plane { v: r3.add(r2) }.normalize(),
+            far: Plane { v: r3.sub(r2) }.normalize(),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn to_soa(&self) -> FrustumSoA {
+        FrustumSoA::from_frustum(self)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn intersects_sphere(&self, s: Sphere) -> bool {
+        neg_r := -s.radius()
+        c := s.center()
+        self.left.signed_distance(c) >= neg_r &&
+            self.right.signed_distance(c) >= neg_r &&
+            self.bottom.signed_distance(c) >= neg_r &&
+            self.top.signed_distance(c) >= neg_r &&
+            self.near.signed_distance(c) >= neg_r &&
+            self.far.signed_distance(c) >= neg_r
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
+        soa := self.to_soa()
+        soa.intersects_aabb(aabb)
+    }
+}
+
+// SoA4-packed frustum planes (broadcast F32x4 per component for zero-horizontal-add culling).
+@repr(C, align(16))
+pub struct FrustumSoA {
+    px0: F32x4, py0: F32x4, pz0: F32x4, pd0: F32x4,
+    px1: F32x4, py1: F32x4, pz1: F32x4, pd1: F32x4,
+    px2: F32x4, py2: F32x4, pz2: F32x4, pd2: F32x4,
+    px3: F32x4, py3: F32x4, pz3: F32x4, pd3: F32x4,
+    px4: F32x4, py4: F32x4, pz4: F32x4, pd4: F32x4,
+    px5: F32x4, py5: F32x4, pz5: F32x4, pd5: F32x4,
+}
+
+impl FrustumSoA {
+    @inline(always)
+    @thread_safe
+    pub fn from_frustum(f: &Frustum) -> Self {
+        p0 := f.left.v
+        p1 := f.right.v
+        p2 := f.bottom.v
+        p3 := f.top.v
+        p4 := f.near.v
+        p5 := f.far.v
+        Self {
+            px0: F32x4::splat(p0.get(usize(0))), py0: F32x4::splat(p0.get(usize(1))), pz0: F32x4::splat(p0.get(usize(2))), pd0: F32x4::splat(p0.get(usize(3))),
+            px1: F32x4::splat(p1.get(usize(0))), py1: F32x4::splat(p1.get(usize(1))), pz1: F32x4::splat(p1.get(usize(2))), pd1: F32x4::splat(p1.get(usize(3))),
+            px2: F32x4::splat(p2.get(usize(0))), py2: F32x4::splat(p2.get(usize(1))), pz2: F32x4::splat(p2.get(usize(2))), pd2: F32x4::splat(p2.get(usize(3))),
+            px3: F32x4::splat(p3.get(usize(0))), py3: F32x4::splat(p3.get(usize(1))), pz3: F32x4::splat(p3.get(usize(2))), pd3: F32x4::splat(p3.get(usize(3))),
+            px4: F32x4::splat(p4.get(usize(0))), py4: F32x4::splat(p4.get(usize(1))), pz4: F32x4::splat(p4.get(usize(2))), pd4: F32x4::splat(p4.get(usize(3))),
+            px5: F32x4::splat(p5.get(usize(0))), py5: F32x4::splat(p5.get(usize(1))), pz5: F32x4::splat(p5.get(usize(2))), pd5: F32x4::splat(p5.get(usize(3))),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_mat4_rh_zo(vp: &Mat4) -> Self {
+        f := Frustum::from_mat4_rh_zo(vp)
+        Self::from_frustum(&f)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_mat4_rh_no(vp: &Mat4) -> Self {
+        f := Frustum::from_mat4_rh_no(vp)
+        Self::from_frustum(&f)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
+        bmin := aabb.min.v
+        bmax := aabb.max.v
+        c := bmin.add(bmax).mul(F32x4::splat(f32(0.5)))
+        e := bmax.sub(bmin).mul(F32x4::splat(f32(0.5)))
+        cx := c.get(usize(0))
+        cy := c.get(usize(1))
+        cz := c.get(usize(2))
+        ex := e.get(usize(0))
+        ey := e.get(usize(1))
+        ez := e.get(usize(2))
+
+        // Pack 6 planes test via p-vertex radius: r = |nx|*ex + |ny|*ey + |nz|*ez
+        n0x := self.px0.get(usize(0)); n0y := self.py0.get(usize(0)); n0z := self.pz0.get(usize(0)); d0 := self.pd0.get(usize(0))
+        if n0x * cx + n0y * cy + n0z * cz + d0 < -(n0x.abs() * ex + n0y.abs() * ey + n0z.abs() * ez) { return false }
+        n1x := self.px1.get(usize(0)); n1y := self.py1.get(usize(0)); n1z := self.pz1.get(usize(0)); d1 := self.pd1.get(usize(0))
+        if n1x * cx + n1y * cy + n1z * cz + d1 < -(n1x.abs() * ex + n1y.abs() * ey + n1z.abs() * ez) { return false }
+        n2x := self.px2.get(usize(0)); n2y := self.py2.get(usize(0)); n2z := self.pz2.get(usize(0)); d2 := self.pd2.get(usize(0))
+        if n2x * cx + n2y * cy + n2z * cz + d2 < -(n2x.abs() * ex + n2y.abs() * ey + n2z.abs() * ez) { return false }
+        n3x := self.px3.get(usize(0)); n3y := self.py3.get(usize(0)); n3z := self.pz3.get(usize(0)); d3 := self.pd3.get(usize(0))
+        if n3x * cx + n3y * cy + n3z * cz + d3 < -(n3x.abs() * ex + n3y.abs() * ey + n3z.abs() * ez) { return false }
+        n4x := self.px4.get(usize(0)); n4y := self.py4.get(usize(0)); n4z := self.pz4.get(usize(0)); d4 := self.pd4.get(usize(0))
+        if n4x * cx + n4y * cy + n4z * cz + d4 < -(n4x.abs() * ex + n4y.abs() * ey + n4z.abs() * ez) { return false }
+        n5x := self.px5.get(usize(0)); n5y := self.py5.get(usize(0)); n5z := self.pz5.get(usize(0)); d5 := self.pd5.get(usize(0))
+        if n5x * cx + n5y * cy + n5z * cz + d5 < -(n5x.abs() * ex + n5y.abs() * ey + n5z.abs() * ez) { return false }
+        true
+    }
+}
+
+// ---- Aabb (32B aligned, min/max) ----
+
+@repr(C, align(16))
+pub struct Aabb {
+    min: Vec3A,
+    max: Vec3A,
+}
+
+impl Aabb {
+    @inline(always)
+    @thread_safe
+    pub fn new(min: Vec3A, max: Vec3A) -> Self {
+        Self { min: min, max: max }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_vec3(min: Vec3, max: Vec3) -> Self {
+        Self { min: Vec3A::from_vec3(min), max: Vec3A::from_vec3(max) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_center_extents(center: Vec3A, extents: Vec3A) -> Self {
+        Self {
+            min: Vec3A::from_f32x4(zero_w(center.v.sub(extents.v))),
+            max: Vec3A::from_f32x4(zero_w(center.v.add(extents.v))),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn center(&self) -> Vec3A {
+        Vec3A::from_f32x4(zero_w(self.min.v.add(self.max.v).mul(F32x4::splat(f32(0.5)))))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn half_extents(&self) -> Vec3A {
+        Vec3A::from_f32x4(zero_w(self.max.v.sub(self.min.v).mul(F32x4::splat(f32(0.5)))))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn merge(&self, other: &Self) -> Self {
+        Self {
+            min: Vec3A::from_f32x4(self.min.v.min(other.min.v)),
+            max: Vec3A::from_f32x4(self.max.v.max(other.max.v)),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn contains_point(&self, p: Vec3A) -> bool {
+        px := p.x(); py := p.y(); pz := p.z()
+        px >= self.min.x() && px <= self.max.x() &&
+            py >= self.min.y() && py <= self.max.y() &&
+            pz >= self.min.z() && pz <= self.max.z()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.min.x() <= other.max.x() && self.max.x() >= other.min.x() &&
+            self.min.y() <= other.max.y() && self.max.y() >= other.min.y() &&
+            self.min.z() <= other.max.z() && self.max.z() >= other.min.z()
+    }
+
+    // Arvo's abs-basis-column transform (identical bounds to 8 corners, ~3.5x fewer FP ops).
+    @inline(always)
+    @thread_safe
+    pub fn transform(&self, m: &Mat4) -> Self {
+        bmin := self.min.v
+        bmax := self.max.v
+        half := F32x4::splat(f32(0.5))
+        c := bmin.add(bmax).mul(half)
+        e := bmax.sub(bmin).mul(half)
+        c0 := m.c0
+        c1 := m.c1
+        c2 := m.c2
+        c3 := m.c3
+        tc := c2.mul_add(splat_z(c), c1.mul_add(splat_y(c), c0.mul_add(splat_x(c), c3)))
+        te := c2.abs().mul_add(splat_z(e), c1.abs().mul_add(splat_y(e), c0.abs().mul(splat_x(e))))
+        Self {
+            min: Vec3A::from_f32x4(zero_w(tc.sub(te))),
+            max: Vec3A::from_f32x4(zero_w(tc.add(te))),
+        }
+    }
+}
+
+// ---- Ray (32B aligned) ----
+
+@repr(C, align(16))
+pub struct Ray {
+    origin: Vec3A,
+    dir: Vec3A,
+}
+
+impl Ray {
+    @inline(always)
+    @thread_safe
+    pub fn new(origin: Vec3A, dir: Vec3A) -> Self {
+        Self { origin: origin, dir: dir }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn from_vec3(origin: Vec3, dir: Vec3) -> Self {
+        Self { origin: Vec3A::from_vec3(origin), dir: Vec3A::from_vec3(dir) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn at(&self, t: f32) -> Vec3A {
+        Vec3A::from_f32x4(zero_w(F32x4::splat(t).mul_add(self.dir.v, self.origin.v)))
+    }
+
+    // Branchless slab ray-AABB intersection; returns Some(t_enter) (>= 0) or None.
+    @inline(always)
+    @thread_safe
+    pub fn intersect_aabb(&self, aabb: &Aabb) -> Option<f32> {
+        ox := self.origin.x(); oy := self.origin.y(); oz := self.origin.z()
+        dx := self.dir.x(); dy := self.dir.y(); dz := self.dir.z()
+        idx := f32(1.0) / dx
+        idy := f32(1.0) / dy
+        idz := f32(1.0) / dz
+
+        t0x := (aabb.min.x() - ox) * idx
+        t1x := (aabb.max.x() - ox) * idx
+        t0y := (aabb.min.y() - oy) * idy
+        t1y := (aabb.max.y() - oy) * idy
+        t0z := (aabb.min.z() - oz) * idz
+        t1z := (aabb.max.z() - oz) * idz
+
+        tmin := t0x.min(t1x).max(t0y.min(t1y)).max(t0z.min(t1z))
+        tmax := t0x.max(t1x).min(t0y.max(t1y)).min(t0z.max(t1z))
+        if tmax >= f32(0.0) && tmax >= tmin {
+            return .Some(if tmin >= f32(0.0) { tmin } else { f32(0.0) })
+        }
+        .None
+    }
+
+    // Ray-sphere intersection (assumes unit dir); returns Some(t_enter) (>= 0) or None.
+    @inline(always)
+    @thread_safe
+    pub fn intersect_sphere(&self, s: Sphere) -> Option<f32> {
+        oc := zero_w(self.origin.v.sub(s.v))
+        b := f32x4_dot3(oc, self.dir.v)
+        r := s.radius()
+        c := f32x4_dot3(oc, oc) - r * r
+        disc := b * b - c
+        if disc < f32(0.0) { return .None }
+        sq := disc.sqrt()
+        t0 := -b - sq
+        if t0 >= f32(0.0) { return .Some(t0) }
+        t1 := -b + sq
+        if t1 >= f32(0.0) { return .Some(t1) }
+        .None
+    }
+}
+
+// ---- High-ILP Batch Kernels ----
+
+// Branchless SoA4 frustum-sphere culling (zero branches inside hot loop; counts visible spheres).
+// Uses two's-complement vis_acc -= (0xFFFFFFFF for visible, 0 for culled) -> +1 per visible lane.
+@thread_safe
+pub unsafe fn frustum_cull_spheres(frustum: &Frustum, spheres: *const Sphere, count: usize) -> usize {
+    soa := frustum.to_soa()
+    frustum_cull_spheres_soa(&soa, spheres, count)
+}
+
+// Branchless SoA4 frustum-sphere culling (hoisted planes, bit_and-free transpose, counts rejected).
+@thread_safe
+pub unsafe fn frustum_cull_spheres_soa(soa: &FrustumSoA, spheres: *const Sphere, count: usize) -> usize {
+    px0 := soa.px0; py0 := soa.py0; pz0 := soa.pz0; pd0 := soa.pd0
+    px1 := soa.px1; py1 := soa.py1; pz1 := soa.pz1; pd1 := soa.pd1
+    px2 := soa.px2; py2 := soa.py2; pz2 := soa.pz2; pd2 := soa.pd2
+    px3 := soa.px3; py3 := soa.py3; pz3 := soa.pz3; pd3 := soa.pd3
+    px4 := soa.px4; py4 := soa.py4; pz4 := soa.pz4; pd4 := soa.pd4
+    px5 := soa.px5; py5 := soa.py5; pz5 := soa.pz5; pd5 := soa.pd5
+    lo_even := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255)])
+    hi_even := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11)])
+    lo_odd := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255)])
+    hi_odd := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(12), u8(13), u8(14), u8(15)])
+    mlo_lo := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mlo_hi := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7)])
+    mhi_lo := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    mhi_hi := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15)])
+    msb_idx := U8x16::from_bytes([
+        u8(3), u8(3), u8(3), u8(3), u8(7), u8(7), u8(7), u8(7),
+        u8(11), u8(11), u8(11), u8(11), u8(15), u8(15), u8(15), u8(15),
+        ])
+    msb_bit := U8x16::splat(u8(0x80))
+    u_zero := U8x16::zero()
+    mut rej_acc := I32x4::zero()
+    mut ps := spheres.cast<f32>()
+    mut i := usize(0)
+
+    while i + usize(3) < count {
+        s0 := U8x16::from_v128(F32x4::load_unaligned(ps).to_v128())
+        s1 := U8x16::from_v128(F32x4::load_unaligned(ps.add(usize(4))).to_v128())
+        t0 := U8x16::from_v128(s0.swizzle(lo_even).to_v128().bit_or(s1.swizzle(hi_even).to_v128()))
+        t1 := U8x16::from_v128(s0.swizzle(lo_odd).to_v128().bit_or(s1.swizzle(hi_odd).to_v128()))
+
+        s2 := U8x16::from_v128(F32x4::load_unaligned(ps.add(usize(8))).to_v128())
+        s3 := U8x16::from_v128(F32x4::load_unaligned(ps.add(usize(12))).to_v128())
+        t2 := U8x16::from_v128(s2.swizzle(lo_even).to_v128().bit_or(s3.swizzle(hi_even).to_v128()))
+        t3 := U8x16::from_v128(s2.swizzle(lo_odd).to_v128().bit_or(s3.swizzle(hi_odd).to_v128()))
+
+        cx := F32x4::from_v128(t0.swizzle(mlo_lo).to_v128().bit_or(t2.swizzle(mlo_hi).to_v128()))
+        cy := F32x4::from_v128(t1.swizzle(mlo_lo).to_v128().bit_or(t3.swizzle(mlo_hi).to_v128()))
+        cz := F32x4::from_v128(t0.swizzle(mhi_lo).to_v128().bit_or(t2.swizzle(mhi_hi).to_v128()))
+        r := F32x4::from_v128(t1.swizzle(mhi_lo).to_v128().bit_or(t3.swizzle(mhi_hi).to_v128()))
+
+        n01 := px0.mul(cx).add(py0.mul(cy)).add(pz0.mul(cz).add(pd0.add(r))).to_v128()
+            .bit_or(px1.mul(cx).add(py1.mul(cy)).add(pz1.mul(cz).add(pd1.add(r))).to_v128())
+        n23 := px2.mul(cx).add(py2.mul(cy)).add(pz2.mul(cz).add(pd2.add(r))).to_v128()
+            .bit_or(px3.mul(cx).add(py3.mul(cy)).add(pz3.mul(cz).add(pd3.add(r))).to_v128())
+        n45 := px4.mul(cx).add(py4.mul(cy)).add(pz4.mul(cz).add(pd4.add(r))).to_v128()
+            .bit_or(px5.mul(cx).add(py5.mul(cy)).add(pz5.mul(cz).add(pd5.add(r))).to_v128())
+
+        any_neg := n01.bit_or(n23.bit_or(n45))
+        out_mask := U8x16::from_v128(any_neg).swizzle(msb_idx).bit_and(msb_bit).gt(u_zero).to_v128()
+        rej_acc = rej_acc.sub(I32x4::from_v128(out_mask))
+
+        ps = ps.add(usize(16))
+        i = i + usize(4)
+    }
+
+    mut total := (count - (count % usize(4))) - usize(
+        rej_acc.get(usize(0)) + rej_acc.get(usize(1)) +
+            rej_acc.get(usize(2)) + rej_acc.get(usize(3)),
+    )
+
+    while i < count {
+        x := ps.read()
+        y := ps.add(usize(1)).read()
+        z := ps.add(usize(2)).read()
+        nr := -ps.add(usize(3)).read()
+        if px0.get(usize(0)) * x + py0.get(usize(0)) * y + pz0.get(usize(0)) * z + pd0.get(usize(0)) >= nr &&
+            px1.get(usize(0)) * x + py1.get(usize(0)) * y + pz1.get(usize(0)) * z + pd1.get(usize(0)) >= nr &&
+            px2.get(usize(0)) * x + py2.get(usize(0)) * y + pz2.get(usize(0)) * z + pd2.get(usize(0)) >= nr &&
+            px3.get(usize(0)) * x + py3.get(usize(0)) * y + pz3.get(usize(0)) * z + pd3.get(usize(0)) >= nr &&
+            px4.get(usize(0)) * x + py4.get(usize(0)) * y + pz4.get(usize(0)) * z + pd4.get(usize(0)) >= nr &&
+            px5.get(usize(0)) * x + py5.get(usize(0)) * y + pz5.get(usize(0)) * z + pd5.get(usize(0)) >= nr
+        {
+            total = total + usize(1)
+        }
+        ps = ps.add(usize(4))
+        i = i + usize(1)
+    }
+    total
+}
+
+// Batch Arvo AABB transform (16B-aligned Aabb struct array, inline F32x4, 0 bl, <= 9 V-regs).
+@thread_safe
+pub unsafe fn aabb_transform_batch(m: *const Mat4, aabb_in: *const Aabb, aabb_out: *mut Aabb, count: usize) {
+    sx_m := U8x16::from_bytes([
+        u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3),
+        u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3),
+        ])
+    sy_m := U8x16::from_bytes([
+        u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7),
+        u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7),
+        ])
+    sz_m := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11),
+        u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11),
+        ])
+    half := F32x4::splat(f32(0.5))
+    mut pm := m.cast<f32>()
+    mut pi := aabb_in.cast<f32>()
+    mut po := aabb_out.cast<f32>().cast_mut()
+    mut i := usize(0)
+
+    while i < count {
+        bmin := F32x4::load_unaligned(pi)
+        bmax := F32x4::load_unaligned(pi.add(usize(4)))
+        cu := U8x16::from_v128(bmin.add(bmax).mul(half).to_v128())
+        eu := U8x16::from_v128(bmax.sub(bmin).mul(half).to_v128())
+
+        c0 := F32x4::load_unaligned(pm)
+        c1 := F32x4::load_unaligned(pm.add(usize(4)))
+        c2 := F32x4::load_unaligned(pm.add(usize(8)))
+        c3 := F32x4::load_unaligned(pm.add(usize(12)))
+
+        tc := c0.mul(F32x4::from_v128(cu.swizzle(sx_m).to_v128()))
+            .add(c1.mul(F32x4::from_v128(cu.swizzle(sy_m).to_v128())))
+            .add(c2.mul(F32x4::from_v128(cu.swizzle(sz_m).to_v128())).add(c3))
+        te := c0.abs().mul(F32x4::from_v128(eu.swizzle(sx_m).to_v128()))
+            .add(c1.abs().mul(F32x4::from_v128(eu.swizzle(sy_m).to_v128())))
+            .add(c2.abs().mul(F32x4::from_v128(eu.swizzle(sz_m).to_v128())))
+
+        tc.sub(te).store_unaligned(po)
+        tc.add(te).store_unaligned(po.add(usize(4)))
+        po.add(usize(3)).write(f32(0.0))
+        po.add(usize(7)).write(f32(0.0))
+
+        pm = pm.add(usize(16))
+        pi = pi.add(usize(8))
+        po = po.add(usize(8))
+        i = i + usize(1)
+    }
+}
+
+// Batch Arvo AABB transform for packed 12B Vec3 min/max arrays (F32x4 SIMD, 4->3 zero-overlap stores).
+@thread_safe
+pub unsafe fn aabb_minmax_vec3_transform_batch(
+    m: *const Mat4,
+    min_in: *const Vec3,
+    max_in: *const Vec3,
+    min_out: *mut Vec3,
+    max_out: *mut Vec3,
+    count: usize,
+) {
+    half_v := F32x4::splat(f32(0.5))
+    sx_m := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3)])
+    sy_m := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7)])
+    sz_m := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11)])
+    pk0_a := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255)])
+    pk0_b := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3)])
+    pk1_a := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    pk1_b := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7)])
+    pk2_a := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
+    pk2_b := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11)])
+    mut pm := m.cast<f32>()
+    mut pmin := min_in.cast<f32>()
+    mut pmax := max_in.cast<f32>()
+    mut omin := min_out.cast<f32>().cast_mut()
+    mut omax := max_out.cast<f32>().cast_mut()
+    half := f32(0.5)
+    mut i := usize(0)
+
+    while i + usize(3) < count {
+        // AABB 0 & 1
+        bmin0 := F32x4::load_unaligned(pmin)
+        bmax0 := F32x4::load_unaligned(pmax)
+        c0u := U8x16::from_v128(bmin0.add(bmax0).mul(half_v).to_v128())
+        e0u := U8x16::from_v128(bmax0.sub(bmin0).mul(half_v).to_v128())
+        m00 := F32x4::load_unaligned(pm)
+        m01 := F32x4::load_unaligned(pm.add(usize(4)))
+        m02 := F32x4::load_unaligned(pm.add(usize(8)))
+        tc0 := m00.mul(F32x4::from_v128(c0u.swizzle(sx_m).to_v128()))
+            .add(m01.mul(F32x4::from_v128(c0u.swizzle(sy_m).to_v128())))
+            .add(m02.mul(F32x4::from_v128(c0u.swizzle(sz_m).to_v128())).add(F32x4::load_unaligned(pm.add(usize(12)))))
+        te0 := m00.abs().mul(F32x4::from_v128(e0u.swizzle(sx_m).to_v128()))
+            .add(m01.abs().mul(F32x4::from_v128(e0u.swizzle(sy_m).to_v128())))
+            .add(m02.abs().mul(F32x4::from_v128(e0u.swizzle(sz_m).to_v128())))
+        mn0 := U8x16::from_v128(tc0.sub(te0).to_v128())
+        mx0 := U8x16::from_v128(tc0.add(te0).to_v128())
+
+        bmin1 := F32x4::load_unaligned(pmin.add(usize(3)))
+        bmax1 := F32x4::load_unaligned(pmax.add(usize(3)))
+        c1u := U8x16::from_v128(bmin1.add(bmax1).mul(half_v).to_v128())
+        e1u := U8x16::from_v128(bmax1.sub(bmin1).mul(half_v).to_v128())
+        m10 := F32x4::load_unaligned(pm.add(usize(16)))
+        m11 := F32x4::load_unaligned(pm.add(usize(20)))
+        m12 := F32x4::load_unaligned(pm.add(usize(24)))
+        tc1 := m10.mul(F32x4::from_v128(c1u.swizzle(sx_m).to_v128()))
+            .add(m11.mul(F32x4::from_v128(c1u.swizzle(sy_m).to_v128())))
+            .add(m12.mul(F32x4::from_v128(c1u.swizzle(sz_m).to_v128())).add(F32x4::load_unaligned(pm.add(usize(28)))))
+        te1 := m10.abs().mul(F32x4::from_v128(e1u.swizzle(sx_m).to_v128()))
+            .add(m11.abs().mul(F32x4::from_v128(e1u.swizzle(sy_m).to_v128())))
+            .add(m12.abs().mul(F32x4::from_v128(e1u.swizzle(sz_m).to_v128())))
+        mn1 := U8x16::from_v128(tc1.sub(te1).to_v128())
+        mx1 := U8x16::from_v128(tc1.add(te1).to_v128())
+
+        F32x4::from_v128(mn0.swizzle(pk0_a).to_v128().bit_or(mn1.swizzle(pk0_b).to_v128())).store_unaligned(omin)
+        F32x4::from_v128(mx0.swizzle(pk0_a).to_v128().bit_or(mx1.swizzle(pk0_b).to_v128())).store_unaligned(omax)
+
+        // AABB 2
+        bmin2 := F32x4::load_unaligned(pmin.add(usize(6)))
+        bmax2 := F32x4::load_unaligned(pmax.add(usize(6)))
+        c2u := U8x16::from_v128(bmin2.add(bmax2).mul(half_v).to_v128())
+        e2u := U8x16::from_v128(bmax2.sub(bmin2).mul(half_v).to_v128())
+        m20 := F32x4::load_unaligned(pm.add(usize(32)))
+        m21 := F32x4::load_unaligned(pm.add(usize(36)))
+        m22 := F32x4::load_unaligned(pm.add(usize(40)))
+        tc2 := m20.mul(F32x4::from_v128(c2u.swizzle(sx_m).to_v128()))
+            .add(m21.mul(F32x4::from_v128(c2u.swizzle(sy_m).to_v128())))
+            .add(m22.mul(F32x4::from_v128(c2u.swizzle(sz_m).to_v128())).add(F32x4::load_unaligned(pm.add(usize(44)))))
+        te2 := m20.abs().mul(F32x4::from_v128(e2u.swizzle(sx_m).to_v128()))
+            .add(m21.abs().mul(F32x4::from_v128(e2u.swizzle(sy_m).to_v128())))
+            .add(m22.abs().mul(F32x4::from_v128(e2u.swizzle(sz_m).to_v128())))
+        mn2 := U8x16::from_v128(tc2.sub(te2).to_v128())
+        mx2 := U8x16::from_v128(tc2.add(te2).to_v128())
+
+        F32x4::from_v128(mn1.swizzle(pk1_a).to_v128().bit_or(mn2.swizzle(pk1_b).to_v128())).store_unaligned(omin.add(usize(4)))
+        F32x4::from_v128(mx1.swizzle(pk1_a).to_v128().bit_or(mx2.swizzle(pk1_b).to_v128())).store_unaligned(omax.add(usize(4)))
+
+        // AABB 3 (scalar loads for last Vec3 avoided because i + 3 < count guarantees 16B readable on AABB 0..2; for AABB 3 use scalar load or guard? Wait: i+3<count means idx=i+3 has only 12B at tail! Use i+4<count or scalar for idx 3!)
+        c3x := (pmin.add(usize(9)).read() + pmax.add(usize(9)).read()) * half
+        c3y := (pmin.add(usize(10)).read() + pmax.add(usize(10)).read()) * half
+        c3z := (pmin.add(usize(11)).read() + pmax.add(usize(11)).read()) * half
+        e3x := (pmax.add(usize(9)).read() - pmin.add(usize(9)).read()) * half
+        e3y := (pmax.add(usize(10)).read() - pmin.add(usize(10)).read()) * half
+        e3z := (pmax.add(usize(11)).read() - pmin.add(usize(11)).read()) * half
+        m30 := F32x4::load_unaligned(pm.add(usize(48)))
+        m31 := F32x4::load_unaligned(pm.add(usize(52)))
+        m32 := F32x4::load_unaligned(pm.add(usize(56)))
+        tc3 := m30.mul(F32x4::splat(c3x))
+            .add(m31.mul(F32x4::splat(c3y)))
+            .add(m32.mul(F32x4::splat(c3z)).add(F32x4::load_unaligned(pm.add(usize(60)))))
+        te3 := m30.abs().mul(F32x4::splat(e3x))
+            .add(m31.abs().mul(F32x4::splat(e3y)))
+            .add(m32.abs().mul(F32x4::splat(e3z)))
+        mn3 := U8x16::from_v128(tc3.sub(te3).to_v128())
+        mx3 := U8x16::from_v128(tc3.add(te3).to_v128())
+
+        F32x4::from_v128(mn2.swizzle(pk2_a).to_v128().bit_or(mn3.swizzle(pk2_b).to_v128())).store_unaligned(omin.add(usize(8)))
+        F32x4::from_v128(mx2.swizzle(pk2_a).to_v128().bit_or(mx3.swizzle(pk2_b).to_v128())).store_unaligned(omax.add(usize(8)))
+
+        pm = pm.add(usize(64))
+        pmin = pmin.add(usize(12))
+        pmax = pmax.add(usize(12))
+        omin = omin.add(usize(12))
+        omax = omax.add(usize(12))
+        i = i + usize(4)
+    }
+
+    while i < count {
+        cx := (pmin.read() + pmax.read()) * half
+        cy := (pmin.add(usize(1)).read() + pmax.add(usize(1)).read()) * half
+        cz := (pmin.add(usize(2)).read() + pmax.add(usize(2)).read()) * half
+        ex := (pmax.read() - pmin.read()) * half
+        ey := (pmax.add(usize(1)).read() - pmin.add(usize(1)).read()) * half
+        ez := (pmax.add(usize(2)).read() - pmin.add(usize(2)).read()) * half
+
+        m0 := pm.read(); m1 := pm.add(usize(4)).read(); m2 := pm.add(usize(8)).read()
+        tcx := (m0 * cx + m1 * cy) + (m2 * cz + pm.add(usize(12)).read())
+        tex := (m0.abs() * ex + m1.abs() * ey) + m2.abs() * ez
+        omin.write(tcx - tex)
+        omax.write(tcx + tex)
+
+        m3 := pm.add(usize(1)).read(); m4 := pm.add(usize(5)).read(); m5 := pm.add(usize(9)).read()
+        tcy := (m3 * cx + m4 * cy) + (m5 * cz + pm.add(usize(13)).read())
+        tey := (m3.abs() * ex + m4.abs() * ey) + m5.abs() * ez
+        omin.add(usize(1)).write(tcy - tey)
+        omax.add(usize(1)).write(tcy + tey)
+
+        m6 := pm.add(usize(2)).read(); m7 := pm.add(usize(6)).read(); m8 := pm.add(usize(10)).read()
+        tcz := (m6 * cx + m7 * cy) + (m8 * cz + pm.add(usize(14)).read())
+        tez := (m6.abs() * ex + m7.abs() * ey) + m8.abs() * ez
+        omin.add(usize(2)).write(tcz - tez)
+        omax.add(usize(2)).write(tcz + tez)
+
+        pm = pm.add(usize(16))
+        pmin = pmin.add(usize(3))
+        pmax = pmax.add(usize(3))
+        omin = omin.add(usize(3))
+        omax = omax.add(usize(3))
+        i = i + usize(1)
+    }
+}
+
+// Fused skinning pipeline: local * v = quat_rotate(q, s * v) + t, then parent * (local * v).
+// Mathematically identical to (parent * from_trs(t, q, s)) * v — hoisted two, 0 bl, 0 swizzle!
+@thread_safe
+pub unsafe fn skinning_pipeline(
+    parent: *const Mat4,
+    t: *const Vec3,
+    q: *const Quat,
+    s: *const Vec3,
+    v: *const Vec3,
+    out: *mut Vec3,
+    count: usize,
+) {
+    two := f32(2.0)
+    mut pp := parent.cast<f32>()
+    mut pt := t.cast<f32>()
+    mut pq := q.cast<f32>()
+    mut ps := s.cast<f32>()
+    mut pv := v.cast<f32>()
+    mut po := out.cast<f32>().cast_mut()
+    mut i := usize(0)
+
+    while i < count {
+        svx := pv.read() * ps.read()
+        svy := pv.add(usize(1)).read() * ps.add(usize(1)).read()
+        svz := pv.add(usize(2)).read() * ps.add(usize(2)).read()
+
+        qx := pq.read(); qy := pq.add(usize(1)).read(); qz := pq.add(usize(2)).read(); qw := pq.add(usize(3)).read()
+        tx := (qy * svz - qz * svy) * two
+        ty := (qz * svx - qx * svz) * two
+        tz := (qx * svy - qy * svx) * two
+
+        lx := svx + qw * tx + (qy * tz - qz * ty) + pt.read()
+        ly := svy + qw * ty + (qz * tx - qx * tz) + pt.add(usize(1)).read()
+        lz := svz + qw * tz + (qx * ty - qy * tx) + pt.add(usize(2)).read()
+
+        ox := pp.read() * lx + pp.add(usize(4)).read() * ly + (pp.add(usize(8)).read() * lz + pp.add(usize(12)).read())
+        oy := pp.add(usize(1)).read() * lx + pp.add(usize(5)).read() * ly + (pp.add(usize(9)).read() * lz + pp.add(usize(13)).read())
+        oz := pp.add(usize(2)).read() * lx + pp.add(usize(6)).read() * ly + (pp.add(usize(10)).read() * lz + pp.add(usize(14)).read())
+
+        po.write(ox)
+        po.add(usize(1)).write(oy)
+        po.add(usize(2)).write(oz)
+
+        pp = pp.add(usize(16))
+        pt = pt.add(usize(3))
+        pq = pq.add(usize(4))
+        ps = ps.add(usize(3))
+        pv = pv.add(usize(3))
+        po = po.add(usize(3))
+        i = i + usize(1)
+    }
+}

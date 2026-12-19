@@ -1,0 +1,25 @@
+# Build outputs & compiler caches
+build/
+**/build/
+*.dSYM/
+*.tar.gz
+*.o
+*.a
+*.dylib
+*.so
+*.exe
+
+# Local lockfiles created by bench subproject
+bench/dunder/dunder.lock
+
+# Rival benchmark vendored headers & compiled binaries
+bench/rivals/vendor/
+bench/rivals/rust/target/
+bench/rivals/cpp/bin/
+bench/rivals/swift/bin/
+bench/rivals/results_*.tmp.json
+**/__pycache__/
+*.pyc
+
+# OS junk
+.DS_Store
