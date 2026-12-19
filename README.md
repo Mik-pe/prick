@@ -93,37 +93,37 @@ All benchmarks run on **Apple M5** (macOS arm64, 24 GB) with identical `xorshift
 
 ### Apples-to-Apples AoS (23 Workloads, Median `ns/op` & Speedup Ratio)
 
-`> 1.00x` means `prick` is faster. `prick` beats **all 10 rival configurations** on geometric mean speedup (and holds #1 outright on `vec4_fma_batch`, `mat4_mul_chain`, `quat_slerp_batch`, `quat_to_mat4_batch`, and `skinning_pipeline`).
+`> 1.00x` means `prick` is faster. `prick` beats **all 10 rival configurations** on geometric mean speedup (and holds #1 outright on `vec4_fma_batch`, `mat4_mul_chain`, `quat_slerp_batch`, `quat_to_mat4_batch`, `skinning_pipeline`, and ties #1 on `frustum_cull_spheres`).
 
 ```text
 workload                        prick_aos     vs glam  vs glam3a  vs nalg  vs glm_d  vs glm_n  vs cglm  vs eigen   vs hmm  vs swift  vs swift_u  chk
 ----------------------------------------------------------------------------------------------------------------------------------------------------
-vec3_dot_batch                     0.36ns       2.28x      0.96x    2.29x     0.60x     0.82x    0.60x     1.16x    0.60x     0.82x       0.82x   OK
-vec3_cross_batch                   0.65ns       1.27x      0.98x    1.27x     0.44x     0.93x    0.44x     0.44x    0.44x     0.89x       0.89x   OK
-vec3_normalize_batch               0.53ns       0.90x      1.27x    0.86x     0.90x     1.31x    1.47x     1.71x    0.44x     1.54x       1.54x   OK
-vec4_dot_batch                     0.36ns       0.86x      0.97x    1.86x     0.94x     0.77x    0.77x     0.77x    0.77x     0.77x       0.77x   OK
-vec4_fma_batch                     0.49ns       1.97x      1.98x    2.02x     1.04x     1.05x    1.04x     1.05x    1.05x     1.11x       1.10x   OK
-mat4_mul_chain                     2.67ns       1.04x      1.04x    1.04x     1.02x     1.24x    1.23x     1.24x    1.24x     1.23x       1.24x   OK
-mat4_mul_batch                     2.56ns       0.64x      0.64x    0.65x     1.55x     0.60x    0.60x     0.61x    0.60x     0.60x       0.60x   OK
-mat4_mul_vec4_batch                0.64ns       0.80x      0.80x    1.52x     1.03x     0.78x    0.65x     0.76x    0.65x     0.65x       0.65x   OK
-mat4_transform_point3_batch        0.66ns       1.34x      0.74x    2.15x     1.21x     1.12x    0.78x     1.22x    0.76x     0.63x       0.63x   OK
-mat4_inverse_general_batch         6.60ns       0.67x      0.68x    2.11x     1.25x     0.59x    0.56x     1.83x    1.36x     0.73x       0.72x   OK
-mat4_inverse_affine_batch          3.21ns       0.84x      0.75x    1.12x     1.04x     1.23x    1.15x     0.93x    2.79x     1.11x       1.10x   OK
-mat4_transpose_batch               1.38ns       0.77x      0.76x    1.01x     1.00x     1.00x    0.70x     1.01x    1.42x     0.73x       0.72x   OK
+vec3_dot_batch                     0.30ns       2.72x      1.15x    2.73x     0.72x     0.98x    0.72x     1.38x    0.72x     0.98x       0.98x   OK
+vec3_cross_batch                   0.41ns       2.01x      1.55x    2.01x     0.69x     1.47x    0.69x     0.69x    0.69x     1.41x       1.42x   OK
+vec3_normalize_batch               0.45ns       1.08x      1.52x    1.03x     1.08x     1.57x    1.76x     2.05x    0.53x     1.85x       1.84x   OK
+vec4_dot_batch                     0.37ns       0.84x      0.95x    1.82x     0.92x     0.75x    0.75x     0.75x    0.75x     0.75x       0.75x   OK
+vec4_fma_batch                     0.50ns       1.91x      1.91x    1.95x     1.01x     1.01x    1.01x     1.01x    1.01x     1.08x       1.07x   OK
+mat4_mul_chain                     2.64ns       1.05x      1.05x    1.05x     1.04x     1.25x    1.25x     1.26x    1.25x     1.25x       1.26x   OK
+mat4_mul_batch                     2.49ns       0.66x      0.66x    0.67x     1.59x     0.62x    0.62x     0.63x    0.62x     0.62x       0.62x   OK
+mat4_mul_vec4_batch                0.63ns       0.81x      0.81x    1.54x     1.04x     0.79x    0.66x     0.77x    0.66x     0.66x       0.66x   OK
+mat4_transform_point3_batch        0.66ns       1.34x      0.74x    2.14x     1.20x     1.12x    0.78x     1.21x    0.76x     0.63x       0.63x   OK
+mat4_inverse_general_batch         6.62ns       0.67x      0.68x    2.10x     1.25x     0.59x    0.56x     1.82x    1.36x     0.72x       0.72x   OK
+mat4_inverse_affine_batch          3.18ns       0.85x      0.76x    1.13x     1.04x     1.24x    1.16x     0.94x    2.82x     1.12x       1.10x   OK
+mat4_transpose_batch               1.36ns       0.78x      0.78x    1.02x     1.02x     1.02x    0.72x     1.02x    1.45x     0.74x       0.74x   OK
 mat4_perspective_look_at_batch     7.01ns       1.27x      1.23x    1.58x     1.71x     1.25x    0.94x     1.32x    0.90x     1.27x       1.25x   OK
-quat_mul_chain                     2.63ns       1.08x      1.02x    2.20x     1.37x     1.36x    1.20x     1.37x    1.43x     0.91x       0.85x   OK
-quat_mul_batch                     0.97ns       0.66x      0.66x    1.09x     0.63x     0.86x    0.79x     0.63x    0.61x     0.55x       0.55x   OK
-quat_normalize_batch               0.55ns       1.25x      1.24x    0.81x     1.54x     1.63x    1.24x     1.24x    1.29x     1.60x       1.62x   OK
-quat_rotate_vec3_batch             1.65ns       1.08x      1.10x    1.05x     0.37x     0.78x    1.54x     0.81x    0.43x     0.65x       0.65x   OK
-quat_slerp_batch                   2.30ns       1.74x      1.74x    6.79x     6.34x     8.04x    6.09x     5.97x    7.52x    10.09x      10.01x   OK
-quat_to_mat4_batch                 1.55ns       1.30x      1.28x    1.13x     1.14x     1.10x    1.40x     1.20x    1.80x     1.56x       1.56x   OK
-mat4_from_trs_batch                2.03ns       1.16x      1.16x    1.14x     1.06x     1.14x    1.70x     0.97x    1.82x     1.35x       1.35x   OK
-skinning_pipeline                  3.12ns       1.40x      1.38x    2.65x     1.97x     1.23x    1.37x     1.54x    1.64x     1.45x       1.46x   OK
-frustum_cull_spheres               1.09ns       4.42x      4.42x    3.96x     1.14x     5.26x    0.98x     1.81x    0.98x     4.36x       4.29x   OK
-aabb_transform_batch               1.85ns       1.33x      0.75x    1.74x     1.75x     1.45x    1.13x     1.21x    1.13x     1.32x       1.32x   OK
+quat_mul_chain                     2.65ns       1.08x      1.01x    2.19x     1.36x     1.35x    1.19x     1.36x    1.42x     0.90x       0.84x   OK
+quat_mul_batch                     0.97ns       0.66x      0.66x    1.09x     0.63x     0.86x    0.78x     0.63x    0.60x     0.55x       0.55x   OK
+quat_normalize_batch               0.55ns       1.25x      1.24x    0.82x     1.55x     1.64x    1.24x     1.25x    1.29x     1.61x       1.62x   OK
+quat_rotate_vec3_batch             1.08ns       1.66x      1.68x    1.60x     0.57x     1.20x    2.36x     1.24x    0.66x     1.00x       1.00x   OK
+quat_slerp_batch                   2.34ns       1.70x      1.71x    6.66x     6.22x     7.89x    5.98x     5.86x    7.38x     9.90x       9.83x   OK
+quat_to_mat4_batch                 1.56ns       1.29x      1.27x    1.12x     1.13x     1.09x    1.39x     1.19x    1.79x     1.55x       1.55x   OK
+mat4_from_trs_batch                2.03ns       1.16x      1.16x    1.14x     1.07x     1.14x    1.70x     0.97x    1.82x     1.36x       1.36x   OK
+skinning_pipeline                  3.09ns       1.41x      1.39x    2.67x     1.99x     1.24x    1.39x     1.56x    1.66x     1.47x       1.47x   OK
+frustum_cull_spheres               1.07ns       4.49x      4.49x    4.02x     1.16x     5.34x    1.00x     1.84x    1.00x     4.42x       4.36x   OK
+aabb_transform_batch               1.84ns       1.34x      0.76x    1.75x     1.77x     1.46x    1.14x     1.22x    1.14x     1.33x       1.33x   OK
 ----------------------------------------------------------------------------------------------------------------------------------------------------
-GEOMEAN speedup                                 1.17x      1.07x    1.55x     1.13x     1.20x    1.03x     1.14x    1.06x     1.14x       1.13x
-Wins (>=1.00x)                                  15/23      12/23    20/23     16/23     14/23    12/23     15/23    12/23     12/23       12/23
+GEOMEAN speedup                                 1.24x      1.13x    1.64x     1.19x     1.27x    1.09x     1.21x    1.12x     1.20x       1.20x
+Wins (>=1.00x)                                  16/23      14/23    21/23     18/23     17/23    12/23     16/23    12/23     13/23       13/23
 ```
 
 ### Optional SoA4 / AoSoA4 Batch API (6 Workloads, Kept Separate from AoS)
@@ -133,18 +133,18 @@ For engine-scale batches that can store data in 4-wide SoA layout (`Vec3x4`, `Qu
 ```text
 workload                        prick_soa     vs glam  vs glam3a  vs nalg  vs glm_d  vs glm_n  vs cglm  vs eigen   vs hmm  vs swift  vs swift_u  chk
 ----------------------------------------------------------------------------------------------------------------------------------------------------
-vec3_dot_batch                     0.21ns       3.95x      1.67x    3.97x     1.05x     1.43x    1.04x     2.00x    1.05x     1.42x       1.43x   OK
-vec3_cross_batch                   0.28ns       2.96x      2.28x    2.96x     1.02x     2.17x    1.02x     1.02x    1.02x     2.08x       2.09x   OK
-vec3_normalize_batch               0.24ns       1.99x      2.81x    1.89x     1.99x     2.89x    3.25x     3.78x    0.97x     3.41x       3.40x   OK
-quat_mul_batch                     0.38ns       1.67x      1.67x    2.75x     1.58x     2.17x    1.98x     1.58x    1.53x     1.38x       1.38x   OK
-quat_slerp_batch                   1.67ns       2.39x      2.40x    9.35x     8.73x    11.06x    8.38x     8.22x   10.35x    13.88x      13.78x   OK
-frustum_cull_spheres               1.09ns       4.42x      4.42x    3.96x     1.14x     5.26x    0.98x     1.81x    0.98x     4.36x       4.29x   OK
+vec3_dot_batch                     0.21ns       3.86x      1.63x    3.87x     1.02x     1.40x    1.02x     1.95x    1.02x     1.39x       1.39x   OK
+vec3_cross_batch                   0.29ns       2.88x      2.22x    2.88x     0.99x     2.11x    1.00x     0.99x    0.99x     2.03x       2.03x   OK
+vec3_normalize_batch               0.25ns       1.94x      2.75x    1.85x     1.95x     2.83x    3.19x     3.70x    0.95x     3.34x       3.33x   OK
+quat_mul_batch                     0.39ns       1.66x      1.66x    2.73x     1.57x     2.15x    1.97x     1.57x    1.52x     1.37x       1.37x   OK
+quat_slerp_batch                   1.65ns       2.41x      2.43x    9.44x     8.82x    11.18x    8.47x     8.30x   10.46x    14.02x      13.92x   OK
+frustum_cull_spheres               1.08ns       4.45x      4.45x    3.99x     1.15x     5.29x    0.99x     1.82x    0.99x     4.38x       4.32x   OK
 ----------------------------------------------------------------------------------------------------------------------------------------------------
-GEOMEAN speedup                                 2.73x      2.40x    3.62x     1.80x     3.23x    1.96x     2.38x    1.59x     3.07x       3.06x
-Wins (>=1.00x)                                    6/6        6/6      6/6       6/6       6/6      5/6       6/6      4/6       6/6         6/6
+GEOMEAN speedup                                 2.70x      2.37x    3.58x     1.78x     3.19x    1.94x     2.35x    1.57x     3.04x       3.03x
+Wins (>=1.00x)                                    6/6        6/6      6/6       5/6       6/6      4/6       5/6      3/6       6/6         6/6
 ```
 
-*Honest notes*: `prick` wins on geomean over every rival, while still trailing the fastest single-op rival on a few AoS kernels (e.g. `mat4_mul_batch` 2.56 ns vs `cglm`/`glm_neon` 1.53 ns, `mat4_inverse_general_batch` 6.60 ns vs `cglm` 3.71 ns, `quat_mul_batch` 0.97 ns vs `swift_simd` 0.53 ns, `quat_rotate_vec3_batch` 1.65 ns vs `glm_default` 0.62 ns) due to current Dunder 2.8.0 codegen limits (register-pressure spills, `fmla` `v18` destination bounce, and scalar `fmadd` bounce). Where data is stored SoA4, `prick` leads across the board (`quatx4_slerp_batch` is **13.88×** faster than Apple `swift_simd`).
+*Honest notes*: `prick` wins on geomean over every rival, while still trailing the fastest single-op rival on a few AoS kernels (e.g. `mat4_mul_batch` 2.49 ns vs `cglm`/`glm_neon` 1.53 ns, `mat4_inverse_general_batch` 6.62 ns vs `cglm` 3.71 ns, `quat_mul_batch` 0.97 ns vs `swift_simd` 0.53 ns, `vec3_cross_batch` 0.41 ns vs `cglm`/`hmm` 0.29 ns). Inspection via `otool -tV` shows `cglm`/`hmm` auto-vectorize packed `Vec3`/`Vec4` loops to ARM64 NEON `ld3.4s`, `st3.4s`, `ld4.4s`, and `faddp.4s` (plus `uzp`/`zip`/`trn`/`fmls`), whereas Dunder 2.8.0 `std.simd` does not expose those intrinsics yet (forcing `tbl.16b` emulations). Exposing `ld3`/`st3`/`ld4`/`faddp` (and indexed `fmla.4s`) in Dunder 2.9 is the exact remaining lever on packed AoS `Vec3`/`Vec4`. Where data is stored SoA4, `prick` leads across the board (`quatx4_slerp_batch` is **14.02×** faster than Apple `swift_simd`).
 
 ## Tests & Reproducing Benchmarks
 

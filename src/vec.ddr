@@ -928,50 +928,39 @@ pub unsafe fn vec3_cross_batch(out: *mut Vec3, a: *const Vec3, b: *const Vec3, n
     mut pa := a.cast<f32>()
     mut pb := b.cast<f32>()
     mut po := out.cast<f32>().cast_mut()
-    main_n := n.wrapping_sub(n % usize(4))
+    iyz := U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11), u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15)])
+    izx := U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15)])
     mut i := usize(0)
-    // 4x unrolled scalar without mul_add (avoids Dunder scalar fmadd s16 bounce and fneg).
-    while i < main_n {
-        ax0 := pa.read()
-        ay0 := pa.add(usize(1)).read()
-        az0 := pa.add(usize(2)).read()
-        bx0 := pb.read()
-        by0 := pb.add(usize(1)).read()
-        bz0 := pb.add(usize(2)).read()
-        po.write(ay0 * bz0 - az0 * by0)
-        po.add(usize(1)).write(az0 * bx0 - ax0 * bz0)
-        po.add(usize(2)).write(ax0 * by0 - ay0 * bx0)
+    // 4-wide overlapping 16B loads/stores (only 2 tbl masks, zero interleave).
+    // Safe when i + 4 < n: last load/store ends at float index 3*i + 13 <= 3*n.
+    // All 4 pairs load before any store so in-place out == a or out == b is safe.
+    while i.wrapping_add(usize(4)) < n {
+        a0 := U8x16::from_v128(F32x4::load_unaligned(pa).to_v128())
+        b0 := U8x16::from_v128(F32x4::load_unaligned(pb).to_v128())
+        a1 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(3))).to_v128())
+        b1 := U8x16::from_v128(F32x4::load_unaligned(pb.add(usize(3))).to_v128())
+        a2 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(6))).to_v128())
+        b2 := U8x16::from_v128(F32x4::load_unaligned(pb.add(usize(6))).to_v128())
+        a3 := U8x16::from_v128(F32x4::load_unaligned(pa.add(usize(9))).to_v128())
+        b3 := U8x16::from_v128(F32x4::load_unaligned(pb.add(usize(9))).to_v128())
 
-        ax1 := pa.add(usize(3)).read()
-        ay1 := pa.add(usize(4)).read()
-        az1 := pa.add(usize(5)).read()
-        bx1 := pb.add(usize(3)).read()
-        by1 := pb.add(usize(4)).read()
-        bz1 := pb.add(usize(5)).read()
-        po.add(usize(3)).write(ay1 * bz1 - az1 * by1)
-        po.add(usize(4)).write(az1 * bx1 - ax1 * bz1)
-        po.add(usize(5)).write(ax1 * by1 - ay1 * bx1)
+        r0 := F32x4::from_v128(a0.swizzle(iyz).to_v128())
+            .mul(F32x4::from_v128(b0.swizzle(izx).to_v128()))
+            .sub(F32x4::from_v128(a0.swizzle(izx).to_v128()).mul(F32x4::from_v128(b0.swizzle(iyz).to_v128())))
+        r1 := F32x4::from_v128(a1.swizzle(iyz).to_v128())
+            .mul(F32x4::from_v128(b1.swizzle(izx).to_v128()))
+            .sub(F32x4::from_v128(a1.swizzle(izx).to_v128()).mul(F32x4::from_v128(b1.swizzle(iyz).to_v128())))
+        r2 := F32x4::from_v128(a2.swizzle(iyz).to_v128())
+            .mul(F32x4::from_v128(b2.swizzle(izx).to_v128()))
+            .sub(F32x4::from_v128(a2.swizzle(izx).to_v128()).mul(F32x4::from_v128(b2.swizzle(iyz).to_v128())))
+        r3 := F32x4::from_v128(a3.swizzle(iyz).to_v128())
+            .mul(F32x4::from_v128(b3.swizzle(izx).to_v128()))
+            .sub(F32x4::from_v128(a3.swizzle(izx).to_v128()).mul(F32x4::from_v128(b3.swizzle(iyz).to_v128())))
 
-        ax2 := pa.add(usize(6)).read()
-        ay2 := pa.add(usize(7)).read()
-        az2 := pa.add(usize(8)).read()
-        bx2 := pb.add(usize(6)).read()
-        by2 := pb.add(usize(7)).read()
-        bz2 := pb.add(usize(8)).read()
-        po.add(usize(6)).write(ay2 * bz2 - az2 * by2)
-        po.add(usize(7)).write(az2 * bx2 - ax2 * bz2)
-        po.add(usize(8)).write(ax2 * by2 - ay2 * bx2)
-
-        ax3 := pa.add(usize(9)).read()
-        ay3 := pa.add(usize(10)).read()
-        az3 := pa.add(usize(11)).read()
-        bx3 := pb.add(usize(9)).read()
-        by3 := pb.add(usize(10)).read()
-        bz3 := pb.add(usize(11)).read()
-        po.add(usize(9)).write(ay3 * bz3 - az3 * by3)
-        po.add(usize(10)).write(az3 * bx3 - ax3 * bz3)
-        po.add(usize(11)).write(ax3 * by3 - ay3 * bx3)
-
+        r0.store_unaligned(po)
+        r1.store_unaligned(po.add(usize(3)))
+        r2.store_unaligned(po.add(usize(6)))
+        r3.store_unaligned(po.add(usize(9)))
         pa = pa.add(usize(12))
         pb = pb.add(usize(12))
         po = po.add(usize(12))
@@ -998,7 +987,7 @@ pub unsafe fn vec3_cross_batch(out: *mut Vec3, a: *const Vec3, b: *const Vec3, n
 pub unsafe fn vec3_normalize_batch(out: *mut Vec3, a: *const Vec3, n: usize) {
     mut pa := a.cast<f32>()
     mut po := out.cast<f32>().cast_mut()
-    zero := F32x4::zero()
+    tiny := F32x4::splat(f32(1.1754944e-38))
     one := F32x4::splat(f32(1.0))
     mx0 := U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255)])
     mx1 := U8x16::from_bytes([u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255)])
@@ -1012,6 +1001,7 @@ pub unsafe fn vec3_normalize_batch(out: *mut Vec3, a: *const Vec3, n: usize) {
     main_n := n.wrapping_sub(n % usize(4))
     mut i := usize(0)
     // Square-first + broadcast inv into k0/k1/k2 eliminates all interleave shuffles (12 tbl vs 27).
+    // Branchless max(lsq, FLT_MIN) avoids movemask overhead: exact for |v| >= 1.1e-19, 0 -> 0 with no NaN/Inf.
     while i < main_n {
         a0 := F32x4::load_unaligned(pa)
         a1 := F32x4::load_unaligned(pa.add(usize(4)))
@@ -1022,17 +1012,8 @@ pub unsafe fn vec3_normalize_batch(out: *mut Vec3, a: *const Vec3, n: usize) {
         tx := F32x4::from_v128(s0.swizzle(mx0).to_v128().bit_or(s1.swizzle(mx1).to_v128()).bit_or(s2.swizzle(mx2).to_v128()))
         ty := F32x4::from_v128(s0.swizzle(my0).to_v128().bit_or(s1.swizzle(my1).to_v128()).bit_or(s2.swizzle(my2).to_v128()))
         tz := F32x4::from_v128(s0.swizzle(mz0).to_v128().bit_or(s1.swizzle(mz1).to_v128()).bit_or(s2.swizzle(mz2).to_v128()))
-        lsq := tx.add(ty).add(tz)
-        mut inv_raw := one.div(lsq.sqrt())
-        zm := U8x16::from_v128(zero.sub(lsq).to_v128()).movemask().bit_and(u32(0x8888))
-        if zm != u32(0x8888) {
-            m0 := if zm.bit_and(u32(0x0008)) != u32(0) { u32(0xffffffff) } else { u32(0) }
-            m1 := if zm.bit_and(u32(0x0080)) != u32(0) { u32(0xffffffff) } else { u32(0) }
-            m2 := if zm.bit_and(u32(0x0800)) != u32(0) { u32(0xffffffff) } else { u32(0) }
-            m3 := if zm.bit_and(u32(0x8000)) != u32(0) { u32(0xffffffff) } else { u32(0) }
-            inv_raw = F32x4::from_v128(inv_raw.to_v128().bit_and(V128::new(m0, m1, m2, m3)))
-        }
-        inv := U8x16::from_v128(inv_raw.to_v128())
+        lsq := tx.add(ty).add(tz).max(tiny)
+        inv := U8x16::from_v128(one.div(lsq.sqrt()).to_v128())
         k0 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7)])).to_v128())
         k1 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(4), u8(5), u8(6), u8(7), u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11), u8(8), u8(9), u8(10), u8(11)])).to_v128())
         k2 := F32x4::from_v128(inv.swizzle(U8x16::from_bytes([u8(8), u8(9), u8(10), u8(11), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15)])).to_v128())

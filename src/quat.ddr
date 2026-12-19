@@ -848,13 +848,121 @@ pub unsafe fn quat_normalize_batch(in_q: *const Quat, out: *mut Quat, count: usi
     }
 }
 
-// Clean 1x scalar two-cross Rodrigues rotation on packed 12B Vec3 (<= 10 live FP regs, 0 bl, 0 spills).
+// 4-element SIMD two-cross Rodrigues rotation on packed 12B Vec3 (4->3 zero-overlap str q, 0 bl, 0 v18).
 @thread_safe
 pub unsafe fn quat_rotate_vec3_batch(q: *const Quat, v: *const Vec3, out: *mut Vec3, count: usize) {
+    yzxw_m := U8x16::from_bytes([
+        u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11),
+        u8(0), u8(1), u8(2), u8(3), u8(12), u8(13), u8(14), u8(15),
+        ])
+    zxyw_m := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(0), u8(1), u8(2), u8(3),
+        u8(4), u8(5), u8(6), u8(7), u8(12), u8(13), u8(14), u8(15),
+        ])
+    sw_m := U8x16::from_bytes([
+        u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+        u8(12), u8(13), u8(14), u8(15), u8(12), u8(13), u8(14), u8(15),
+        ])
+    pk0_a := U8x16::from_bytes([
+        u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7),
+        u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255),
+        ])
+    pk0_b := U8x16::from_bytes([
+        u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255),
+        u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3),
+        ])
+    pk1_a := U8x16::from_bytes([
+        u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11),
+        u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255),
+        ])
+    pk1_b := U8x16::from_bytes([
+        u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255),
+        u8(0), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7),
+        ])
+    pk2_a := U8x16::from_bytes([
+        u8(8), u8(9), u8(10), u8(11), u8(255), u8(255), u8(255), u8(255),
+        u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255), u8(255),
+        ])
+    pk2_b := U8x16::from_bytes([
+        u8(255), u8(255), u8(255), u8(255), u8(0), u8(1), u8(2), u8(3),
+        u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10), u8(11),
+        ])
+    two := f32(2.0)
     mut pq := q.cast<f32>()
     mut pv := v.cast<f32>()
     mut po := out.cast<f32>().cast_mut()
     mut i := usize(0)
+
+    // Guard i + 4 < count guarantees pv + 9 still has 16 readable bytes (zero OOB load).
+    while i + usize(4) < count {
+        q0u := U8x16::from_v128(F32x4::load_unaligned(pq).to_v128())
+        v0 := F32x4::load_unaligned(pv)
+        v0u := U8x16::from_v128(v0.to_v128())
+        q0y := F32x4::from_v128(q0u.swizzle(yzxw_m).to_v128())
+        q0z := F32x4::from_v128(q0u.swizzle(zxyw_m).to_v128())
+        t0 := q0y.mul(F32x4::from_v128(v0u.swizzle(zxyw_m).to_v128()))
+            .sub(q0z.mul(F32x4::from_v128(v0u.swizzle(yzxw_m).to_v128())))
+        t0u := U8x16::from_v128(t0.to_v128())
+        d0 := F32x4::from_v128(q0u.swizzle(sw_m).to_v128()).mul(t0)
+            .add(
+                q0y.mul(F32x4::from_v128(t0u.swizzle(zxyw_m).to_v128()))
+                    .sub(q0z.mul(F32x4::from_v128(t0u.swizzle(yzxw_m).to_v128()))),
+            )
+        r0u := U8x16::from_v128(v0.add(d0.add(d0)).to_v128())
+
+        q1u := U8x16::from_v128(F32x4::load_unaligned(pq.add(usize(4))).to_v128())
+        v1 := F32x4::load_unaligned(pv.add(usize(3)))
+        v1u := U8x16::from_v128(v1.to_v128())
+        q1y := F32x4::from_v128(q1u.swizzle(yzxw_m).to_v128())
+        q1z := F32x4::from_v128(q1u.swizzle(zxyw_m).to_v128())
+        t1 := q1y.mul(F32x4::from_v128(v1u.swizzle(zxyw_m).to_v128()))
+            .sub(q1z.mul(F32x4::from_v128(v1u.swizzle(yzxw_m).to_v128())))
+        t1u := U8x16::from_v128(t1.to_v128())
+        d1 := F32x4::from_v128(q1u.swizzle(sw_m).to_v128()).mul(t1)
+            .add(
+                q1y.mul(F32x4::from_v128(t1u.swizzle(zxyw_m).to_v128()))
+                    .sub(q1z.mul(F32x4::from_v128(t1u.swizzle(yzxw_m).to_v128()))),
+            )
+        r1u := U8x16::from_v128(v1.add(d1.add(d1)).to_v128())
+        F32x4::from_v128(r0u.swizzle(pk0_a).to_v128().bit_or(r1u.swizzle(pk0_b).to_v128())).store_unaligned(po)
+
+        q2u := U8x16::from_v128(F32x4::load_unaligned(pq.add(usize(8))).to_v128())
+        v2 := F32x4::load_unaligned(pv.add(usize(6)))
+        v2u := U8x16::from_v128(v2.to_v128())
+        q2y := F32x4::from_v128(q2u.swizzle(yzxw_m).to_v128())
+        q2z := F32x4::from_v128(q2u.swizzle(zxyw_m).to_v128())
+        t2 := q2y.mul(F32x4::from_v128(v2u.swizzle(zxyw_m).to_v128()))
+            .sub(q2z.mul(F32x4::from_v128(v2u.swizzle(yzxw_m).to_v128())))
+        t2u := U8x16::from_v128(t2.to_v128())
+        d2 := F32x4::from_v128(q2u.swizzle(sw_m).to_v128()).mul(t2)
+            .add(
+                q2y.mul(F32x4::from_v128(t2u.swizzle(zxyw_m).to_v128()))
+                    .sub(q2z.mul(F32x4::from_v128(t2u.swizzle(yzxw_m).to_v128()))),
+            )
+        r2u := U8x16::from_v128(v2.add(d2.add(d2)).to_v128())
+        F32x4::from_v128(r1u.swizzle(pk1_a).to_v128().bit_or(r2u.swizzle(pk1_b).to_v128())).store_unaligned(po.add(usize(4)))
+
+        q3u := U8x16::from_v128(F32x4::load_unaligned(pq.add(usize(12))).to_v128())
+        v3 := F32x4::load_unaligned(pv.add(usize(9)))
+        v3u := U8x16::from_v128(v3.to_v128())
+        q3y := F32x4::from_v128(q3u.swizzle(yzxw_m).to_v128())
+        q3z := F32x4::from_v128(q3u.swizzle(zxyw_m).to_v128())
+        t3 := q3y.mul(F32x4::from_v128(v3u.swizzle(zxyw_m).to_v128()))
+            .sub(q3z.mul(F32x4::from_v128(v3u.swizzle(yzxw_m).to_v128())))
+        t3u := U8x16::from_v128(t3.to_v128())
+        d3 := F32x4::from_v128(q3u.swizzle(sw_m).to_v128()).mul(t3)
+            .add(
+                q3y.mul(F32x4::from_v128(t3u.swizzle(zxyw_m).to_v128()))
+                    .sub(q3z.mul(F32x4::from_v128(t3u.swizzle(yzxw_m).to_v128()))),
+            )
+        r3u := U8x16::from_v128(v3.add(d3.add(d3)).to_v128())
+        F32x4::from_v128(r2u.swizzle(pk2_a).to_v128().bit_or(r3u.swizzle(pk2_b).to_v128())).store_unaligned(po.add(usize(8)))
+
+        pq = pq.add(usize(16))
+        pv = pv.add(usize(12))
+        po = po.add(usize(12))
+        i = i + usize(4)
+    }
 
     while i < count {
         qx := pq.read()
@@ -865,9 +973,9 @@ pub unsafe fn quat_rotate_vec3_batch(q: *const Quat, v: *const Vec3, out: *mut V
         vy := pv.add(usize(1)).read()
         vz := pv.add(usize(2)).read()
 
-        tx := (qy * vz - qz * vy) * f32(2.0)
-        ty := (qz * vx - qx * vz) * f32(2.0)
-        tz := (qx * vy - qy * vx) * f32(2.0)
+        tx := (qy * vz - qz * vy) * two
+        ty := (qz * vx - qx * vz) * two
+        tz := (qx * vy - qy * vx) * two
 
         po.write(vx + qw * tx + (qy * tz - qz * ty))
         po.add(usize(1)).write(vy + qw * ty + (qz * tx - qx * tz))
