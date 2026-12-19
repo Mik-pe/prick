@@ -79,8 +79,6 @@ fn main() {
 
 ## Benchmarks
 
-## Benchmarks
-
 All benchmarks run on **Apple M5** (macOS arm64, 24 GB) with identical `xorshift32` → 24-bit exact `f32` inputs, 5 warmup + 15 timed samples (≥ 2.5 ms/sample), anti-DCE sinks, and checksum parity verified across every workload (23/23 AoS **OK**, 6/6 SoA4 **OK**, zero NaN/Inf).
 
 ### Competitor Versions & Flags
